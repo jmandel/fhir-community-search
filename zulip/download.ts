@@ -24,6 +24,14 @@ const STATE_LAST_MESSAGE_ID = "zulip.last_message_id";
 const STATE_EVENT_QUEUE_ID = "zulip.event_queue_id";
 const STATE_LAST_EVENT_ID = "zulip.last_event_id";
 const STATE_LAST_SUCCESSFUL_RUN = "zulip.last_successful_run_at";
+const DEFAULT_EXCLUDED_STREAM_NAMES = [
+  "committers/notification",
+  "tooling/Package Crawlers",
+  "test.fhir.org/internal",
+  "tx.fhir.org/notification",
+  "fhircast-github",
+  "cds hooks/github",
+];
 
 interface Credentials {
   email: string;
@@ -356,6 +364,31 @@ function deleteMessages(db: Database, messageIds: number[]) {
   }
 }
 
+function pruneExcludedStreams(db: Database, excludedStreamNames: Set<string>) {
+  if (excludedStreamNames.size === 0) return;
+  const names = [...excludedStreamNames];
+  const placeholders = names.map(() => "?").join(", ");
+  const count = db
+    .query(`SELECT COUNT(*) as cnt FROM messages WHERE stream_name IN (${placeholders})`)
+    .get(...names) as any;
+
+  if (!count?.cnt) {
+    db.prepare(`DELETE FROM streams WHERE name IN (${placeholders})`).run(...names);
+    return;
+  }
+
+  console.log(`Pruning ${count.cnt.toLocaleString()} message(s) from excluded noisy streams...`);
+  db.exec("BEGIN");
+  try {
+    db.prepare(`DELETE FROM messages WHERE stream_name IN (${placeholders})`).run(...names);
+    db.prepare(`DELETE FROM streams WHERE name IN (${placeholders})`).run(...names);
+    db.exec("COMMIT");
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  }
+}
+
 function createIndexes(db: Database) {
   console.log("Creating indexes...");
   db.exec("CREATE INDEX IF NOT EXISTS idx_stream ON messages(stream_id)");
@@ -492,15 +525,20 @@ async function applyQueuedEvents(creds: Credentials, db: Database, publicStreamI
   }
 }
 
-async function downloadWithApi(creds: Credentials, dbPath: string, appendMode: boolean) {
+async function downloadWithApi(creds: Credentials, dbPath: string, appendMode: boolean, includeNoisyStreams: boolean) {
   console.log("Testing connection...");
   const allStreams = await getStreams(creds);
   console.log(`Found ${allStreams.length} total streams`);
   
-  // Filter to only web-public streams (no private channels)
-  const streams = allStreams.filter(s => s.is_web_public);
+  // Filter to web-public streams, omitting high-volume machine-generated noise by default.
+  const excludedStreamNames = includeNoisyStreams ? new Set<string>() : new Set(DEFAULT_EXCLUDED_STREAM_NAMES);
+  const publicStreams = allStreams.filter(s => s.is_web_public);
+  const streams = publicStreams.filter(s => !excludedStreamNames.has(s.name));
   const publicStreamIds = new Set(streams.map(s => s.stream_id));
-  console.log(`Filtering to ${streams.length} PUBLIC streams only (skipping ${allStreams.length - streams.length} private)`);
+  console.log(
+    `Filtering to ${streams.length} indexed public streams ` +
+    `(skipping ${allStreams.length - publicStreams.length} private and ${publicStreams.length - streams.length} noisy)`
+  );
   
   let db: Database;
   if (appendMode && existsSync(dbPath)) {
@@ -515,6 +553,7 @@ async function downloadWithApi(creds: Credentials, dbPath: string, appendMode: b
   for (const stream of streams) {
     insertStream(db, stream);
   }
+  pruneExcludedStreams(db, excludedStreamNames);
   
   let totalMessages = 0;
   
@@ -632,6 +671,8 @@ Options:
   --output <file>      Output database path (default: zulip/data.db)
   --resume             Resume interrupted download / append new messages
   --incremental        Append new messages and apply queued edit/delete events
+  --include-noisy-streams
+                       Include bot-heavy notification/crawler streams
   --help               Show this help
 
 To get API credentials:
@@ -651,12 +692,14 @@ To get API credentials:
       output: { type: "string", default: new URL("./data.db", import.meta.url).pathname },
       resume: { type: "boolean", default: false },
       incremental: { type: "boolean", default: false },
+      "include-noisy-streams": { type: "boolean", default: false },
       browser: { type: "boolean", default: false },
     },
   });
   
   const dbPath = values.output as string;
   const appendMode = (values.resume as boolean) || (values.incremental as boolean);
+  const includeNoisyStreams = values["include-noisy-streams"] as boolean;
   
   // Determine credentials
   let creds: Credentials | null = null;
@@ -668,7 +711,7 @@ To get API credentials:
   }
   
   if (creds) {
-    await downloadWithApi(creds, dbPath, appendMode);
+    await downloadWithApi(creds, dbPath, appendMode, includeNoisyStreams);
   } else if (values.browser) {
     await downloadWithBrowser(dbPath);
   } else {
@@ -680,6 +723,8 @@ To get API credentials:
     console.error("  --output <file>   Output database path (default: zulip/data.db)");
     console.error("  --resume          Resume interrupted download / append new messages");
     console.error("  --incremental     Append new messages and apply queued edit/delete events");
+    console.error("  --include-noisy-streams");
+    console.error("                    Include bot-heavy notification/crawler streams");
     process.exit(1);
   }
 }

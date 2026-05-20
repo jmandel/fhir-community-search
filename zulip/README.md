@@ -62,6 +62,10 @@ site=https://chat.fhir.org
 Then use: `bun run zulip:download --cred-file ~/.zuliprc`
 
 **Note:** Only public streams are downloaded. Private channels and DMs are excluded.
+By default the loader also excludes high-volume machine-generated streams:
+`committers/notification`, `tooling/Package Crawlers`, `test.fhir.org/internal`,
+`tx.fhir.org/notification`, `fhircast-github`, and `cds hooks/github`. Use
+`--include-noisy-streams` for a full archival rebuild.
 
 ## Incremental Updates
 
@@ -74,9 +78,10 @@ bun run zulip:download --cred-file ~/.zuliprc --incremental
 The loader stores a global Zulip message ID cursor in `loader_state`. Routine
 updates fetch messages after that cursor using the Zulip `GET /messages` API
 with a `channels:public` narrow, then keep only messages from web-public streams
-listed by `/streams`. SQLite FTS triggers keep `messages_fts` current as rows
-are inserted, updated, or deleted, so routine runs no longer rebuild the full
-FTS index.
+listed by `/streams`, excluding the default noisy streams above. Existing rows
+from those noisy streams are pruned during default incremental runs. SQLite FTS
+triggers keep `messages_fts` current as rows are inserted, updated, or deleted,
+so routine runs no longer rebuild the full FTS index.
 
 The loader also registers a Zulip event queue for edit/delete/reaction tracking.
 If the queue is still valid on the next run, queued events are applied before

@@ -11,6 +11,7 @@
     "spec:resolve": "bun run spec/locate.ts resolve",
     "spec:list": "bun run spec/locate.ts list",
     "spec:gc": "bun run spec/locate.ts gc",
-    "spec:grep": "bun run spec/locate.ts grep"
+    "spec:grep": "bun run spec/locate.ts grep",
+    "db:release": "bash scripts/publish-db-releases.sh"
   }
 }

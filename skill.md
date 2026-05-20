@@ -142,11 +142,78 @@ Use this workflow for questions like "when was this language added?", "why did t
    - Search exact issue keys, element paths, commit/PR terms, and likely topic names.
    - Snapshot whole threads. Important rationale often appears before Jira is filed or after a proposed resolution is challenged.
    - Follow links from Jira comments into Zulip threads and from Zulip bot notifications back to Jira.
+   - The default Zulip DB omits high-volume machine-generated notification/crawler streams; use a full `--include-noisy-streams` rebuild only when bot announcements are central evidence.
 
 6. **Triangulate, then report.**
    - Present a timeline with separate dates for discussion, Jira creation/resolution/vote, source commit, PR merge, and publication.
    - Explain what is firmly evidenced and what is inferred.
    - Mention disagreements, later reversals, and whether the current build still matches the historical rule.
+
+## Search Iteration Strategy
+
+FTS is keyword-based, not semantic. Do not search only the user's natural-language question. Build a small set of searches at different levels of specificity, then adjust based on the first results.
+
+Start from precise anchors:
+
+- exact spec phrase copied from current text
+- element path, profile id, extension URL, resource name, operation name, or code system URL
+- Jira key, PR number, commit SHA, ballot id, package id, canonical URL, or Zulip topic title
+
+Then vary the wording:
+
+- FHIR spelling variants: `Bundle.entry.resource`, `Bundle entry resource`, `entry.resource`
+- release/package variants: `R4`, `R4B`, `R5`, `6.0.0-ballot3`, `hl7.fhir.us.core`
+- terminology variants: `Parameters`, `parameter`, `operation parameters`, `MessageHeader.focus`
+- normative words: `SHALL`, `must`, `required`, `prohibited`, `allowed`, `invariant`, `constraint`
+- implementation words: `validation`, `validator`, `example`, `snapshot`, `differential`, `publisher`
+- historical words: `change`, `proposal`, `resolution`, `vote`, `ballot`, `applied`, `published`
+
+Use a search ladder:
+
+```bash
+# Very specific: good when you already have exact wording.
+bun run jira:search fts "\"Parameters resource if and only if\""
+rg "Parameters resource if and only if" <spec-path>
+
+# Element/path level: good when wording may have changed.
+bun run jira:search fts "\"Bundle.entry.resource\" Parameters"
+bun run zulip:search fts "\"Bundle.entry.resource\" Parameters"
+
+# Resource/concept level: good when exact paths were not used in discussion.
+bun run jira:search fts "Bundle Parameters"
+bun run zulip:search fts "Bundle Parameters"
+
+# Related artifact level: good when the cause is elsewhere.
+bun run jira:search fts "\"MessageHeader.focus\" Parameters"
+bun run zulip:search fts "Parameters messaging"
+```
+
+If results are too sparse:
+
+- remove one term at a time instead of inventing a new broad query
+- drop punctuation-heavy paths and search individual parts
+- try synonyms from spec prose, examples, and Jira summaries
+- search Zulip by people or stream if one expert or workgroup is likely involved
+- search source with `rg`, then use nearby filenames and comments as new Jira/Zulip terms
+- use SQL date windows around publication, Jira resolution, or PR merge dates
+
+If results are too noisy:
+
+- add artifact names, exact phrases, stream/workgroup filters, version filters, or date windows
+- group results by issue key, Zulip stream/topic, sender, or year before reading everything
+- prefer snapshots for threads/issues that connect multiple sources, such as a Jira issue mentioned in Zulip or a Jira comment linking a PR
+- move from broad FTS snippets to full snapshots once a candidate looks relevant
+
+Explore several levels of detail before concluding:
+
+- Current wording: what does the current package/source/rendered page say?
+- Release boundary: which published versions have or lack the wording?
+- Source event: which commit or PR changed it?
+- Formal rationale: which Jira issue records disposition, vote, and applied version?
+- Informal rationale: which Zulip thread explains the discussion or objections?
+- Later reassessment: did later Jira/Zulip/spec history reverse or reinterpret the change?
+
+Record failed searches when they shaped the conclusion. A useful report can say, for example, that exact phrase search found nothing in R4/R4B, path-level search found a 2026 reversal issue, and broader messaging/Parameters searches led back to the 2020 rationale.
 
 ## When Spec Locate Cannot Find It
 

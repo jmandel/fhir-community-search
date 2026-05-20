@@ -111,30 +111,22 @@ only moving `jira-latest` and `zulip-latest` releases (tags are data-only, not t
 to git); the titles include the actual data date.
 
 ```bash
-# Compress databases (gzip is widely available)
-gzip -9 -c jira/data.db > jira-data.db.gz
-gzip -9 -c zulip/data.db > zulip-data.db.gz
+# Vacuum, gzip, verify FTS counts, and clobber-upload both assets.
+bun run db:release
 
-DATE=$(date -u +%Y-%m-%d)
-NOTES_JIRA=$'Snapshot date (UTC): '"$DATE"$'\\nAsset: jira-data.db.gz (gzip-compressed SQLite)\\nDownload: https://github.com/jmandel/fhir-community-search/releases/download/jira-latest/jira-data.db.gz'
-NOTES_ZULIP=$'Snapshot date (UTC): '"$DATE"$'\\nAsset: zulip-data.db.gz (gzip-compressed SQLite)\\nDownload: https://github.com/jmandel/fhir-community-search/releases/download/zulip-latest/zulip-data.db.gz'
+# Or publish only one stream.
+bun run db:release jira
+bun run db:release zulip
 
-# Jira latest release (create once if missing, then upload/retitle)
-gh release view jira-latest >/dev/null 2>&1 || \
-  gh release create jira-latest jira-data.db.gz \
-    --title "FHIR Community Search - Jira Data - ${DATE}" \
-    --notes "$NOTES_JIRA"
-gh release upload jira-latest jira-data.db.gz --clobber
-gh release edit jira-latest --title "FHIR Community Search - Jira Data - ${DATE}" --notes "$NOTES_JIRA"
-
-# Zulip latest release (create once if missing, then upload/retitle)
-gh release view zulip-latest >/dev/null 2>&1 || \
-  gh release create zulip-latest zulip-data.db.gz \
-    --title "FHIR Community Search - Zulip Data - ${DATE}" \
-    --notes "$NOTES_ZULIP"
-gh release upload zulip-latest zulip-data.db.gz --clobber
-gh release edit zulip-latest --title "FHIR Community Search - Zulip Data - ${DATE}" --notes "$NOTES_ZULIP"
+# Prepare local gzip files and print release metadata without uploading.
+bun run db:release --no-upload
+bun run db:release --dry-run
 ```
+
+The release script runs `PRAGMA wal_checkpoint(TRUNCATE)`, `VACUUM`, and
+`PRAGMA optimize` before compression. Keep this ordering: vacuum first, gzip
+second, then upload with `--clobber` so the moving release asset URL keeps
+working while the bytes are replaced.
 
 ### Updating Data
 
@@ -155,6 +147,8 @@ bun run zulip:download --cred-file ~/.zuliprc --incremental
 Jira incremental updates poll HL7 Jira Server's `/rest/api/2/search` with a
 bounded `updated >= ... AND updated < ...` JQL window and a small overlap.
 Zulip incremental updates walk public-channel messages from the stored global
-message ID cursor and maintain FTS incrementally with SQLite triggers.
+message ID cursor and maintain FTS incrementally with SQLite triggers. The
+Zulip loader omits high-volume bot notification/crawler streams by default; use
+`--include-noisy-streams` only when rebuilding a full archival database.
 
 After updating, create a new release with fresh database snapshots.
