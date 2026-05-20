@@ -68,7 +68,7 @@ function fts(query: string, limit: number, json: boolean, stream?: string): void
   let sql = `
     SELECT m.id, m.stream_name, m.topic, m.sender_name, m.content, m.timestamp
     FROM messages_fts fts
-    JOIN messages m ON m.id = fts.rowid
+    JOIN messages m ON m.rowid = fts.rowid
     WHERE messages_fts MATCH $query
   `;
   
@@ -429,7 +429,7 @@ Examples:
   bun run src/search.ts sql "SELECT COUNT(*) FROM messages"
 
 Environment:
-  FHIR_CHAT_DB    Path to database file (default: fhir_chat.db)
+  FHIR_ZULIP_DB   Path to database file (default: zulip/data.db)
 `);
 }
 

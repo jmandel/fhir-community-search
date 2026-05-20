@@ -20,6 +20,10 @@ import { existsSync, readFileSync } from "fs";
 
 const BASE_URL = "https://chat.fhir.org";
 const API_URL = `${BASE_URL}/api/v1`;
+const STATE_LAST_MESSAGE_ID = "zulip.last_message_id";
+const STATE_EVENT_QUEUE_ID = "zulip.event_queue_id";
+const STATE_LAST_EVENT_ID = "zulip.last_event_id";
+const STATE_LAST_SUCCESSFUL_RUN = "zulip.last_successful_run_at";
 
 interface Credentials {
   email: string;
@@ -45,6 +49,8 @@ interface ZulipMessage {
   stream_id: number;
   display_recipient: string;  // stream name
   reactions: Array<{ emoji_name: string; user_id: number }>;
+  last_edit_timestamp?: number;
+  last_moved_timestamp?: number;
 }
 
 function parseCredFile(path: string): Credentials {
@@ -65,19 +71,35 @@ function parseCredFile(path: string): Credentials {
   return { email, apiKey };
 }
 
-async function apiRequest(endpoint: string, creds: Credentials, params?: Record<string, string>): Promise<any> {
+async function apiRequest(
+  endpoint: string,
+  creds: Credentials,
+  params?: Record<string, string>,
+  method: "GET" | "POST" = "GET"
+): Promise<any> {
   const url = new URL(`${API_URL}${endpoint}`);
-  if (params) {
+  if (method === "GET" && params) {
     Object.entries(params).forEach(([k, v]) => url.searchParams.set(k, v));
   }
   
   const auth = Buffer.from(`${creds.email}:${creds.apiKey}`).toString("base64");
+  const headers: Record<string, string> = {
+    "Authorization": `Basic ${auth}`,
+    "Accept": "application/json",
+  };
+
+  let body: string | undefined;
+  if (method === "POST") {
+    headers["Content-Type"] = "application/x-www-form-urlencoded";
+    body = new URLSearchParams(params || {}).toString();
+  }
   
   const response = await fetch(url.toString(), {
+    method,
     headers: {
-      "Authorization": `Basic ${auth}`,
-      "Accept": "application/json",
+      ...headers,
     },
+    body,
   });
   
   if (!response.ok) {
@@ -93,20 +115,46 @@ async function getStreams(creds: Credentials): Promise<ZulipStream[]> {
   return result.streams;
 }
 
-async function getMessages(
+async function getMessagesForNarrow(
   creds: Credentials,
-  streamId: number,
+  narrow: string,
   anchor: string | number = "oldest",
-  numAfter = 1000
+  numAfter = 1000,
+  includeAnchor = true
 ): Promise<{ messages: ZulipMessage[]; found_newest: boolean }> {
-  const narrow = JSON.stringify([{ operator: "stream", operand: streamId }]);
   const result = await apiRequest("/messages", creds, {
     anchor: String(anchor),
+    include_anchor: includeAnchor ? "true" : "false",
     num_before: "0",
     num_after: String(numAfter),
     narrow,
+    allow_empty_topic_name: "true",
   });
   return { messages: result.messages, found_newest: result.found_newest };
+}
+
+async function getPublicMessages(
+  creds: Credentials,
+  anchor: string | number,
+  numAfter = 1000,
+  includeAnchor = false
+): Promise<{ messages: ZulipMessage[]; found_newest: boolean }> {
+  return getMessagesForNarrow(
+    creds,
+    JSON.stringify([{ operator: "channels", operand: "public" }]),
+    anchor,
+    numAfter,
+    includeAnchor
+  );
+}
+
+async function getMessagesByIds(creds: Credentials, messageIds: number[]): Promise<ZulipMessage[]> {
+  if (messageIds.length === 0) return [];
+  const result = await apiRequest("/messages", creds, {
+    message_ids: JSON.stringify(messageIds),
+    allow_empty_topic_name: "true",
+  });
+  return result.messages || [];
 }
 
 function createDatabase(dbPath: string): Database {
@@ -115,6 +163,7 @@ function createDatabase(dbPath: string): Database {
   
   // Drop old tables for fresh start
   db.exec("DROP TABLE IF EXISTS messages_fts");
+  db.exec("DROP TABLE IF EXISTS loader_state");
   db.exec("DROP TABLE IF EXISTS messages");
   db.exec("DROP TABLE IF EXISTS streams");
   
@@ -141,6 +190,8 @@ function createDatabase(dbPath: string): Database {
       timestamp INTEGER,
       created_at TEXT,
       reactions TEXT,
+      last_edit_timestamp INTEGER,
+      last_moved_timestamp INTEGER,
       FOREIGN KEY (stream_id) REFERENCES streams(id)
     )
   `);
@@ -155,43 +206,134 @@ function createDatabase(dbPath: string): Database {
       content_rowid='id'
     )
   `);
+
+  createStateTable(db);
+  createFtsTriggers(db);
   
   return db;
 }
 
 function openDatabaseForResume(dbPath: string): Database {
-  return new Database(dbPath);
+  const db = new Database(dbPath);
+  migrateDatabase(db);
+  return db;
 }
 
-function getLastMessageId(db: Database, streamId: number): number | null {
-  const row = db.query(
-    "SELECT MAX(id) as max_id FROM messages WHERE stream_id = ?"
-  ).get(streamId) as any;
+function createStateTable(db: Database) {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS loader_state (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL,
+      updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+    )
+  `);
+}
+
+function columnExists(db: Database, table: string, column: string): boolean {
+  const columns = db.query(`PRAGMA table_info(${table})`).all() as any[];
+  return columns.some(c => c.name === column);
+}
+
+function migrateDatabase(db: Database) {
+  db.exec("PRAGMA journal_mode = WAL");
+  createStateTable(db);
+  if (!columnExists(db, "messages", "last_edit_timestamp")) {
+    db.exec("ALTER TABLE messages ADD COLUMN last_edit_timestamp INTEGER");
+  }
+  if (!columnExists(db, "messages", "last_moved_timestamp")) {
+    db.exec("ALTER TABLE messages ADD COLUMN last_moved_timestamp INTEGER");
+  }
+  createFtsTriggers(db);
+}
+
+function createFtsTriggers(db: Database) {
+  db.exec(`
+    CREATE TRIGGER IF NOT EXISTS messages_ai AFTER INSERT ON messages BEGIN
+      INSERT INTO messages_fts(rowid, stream_name, topic, sender_name, content)
+      VALUES (new.id, new.stream_name, new.topic, new.sender_name, new.content);
+    END;
+
+    CREATE TRIGGER IF NOT EXISTS messages_ad AFTER DELETE ON messages BEGIN
+      INSERT INTO messages_fts(messages_fts, rowid, stream_name, topic, sender_name, content)
+      VALUES('delete', old.id, old.stream_name, old.topic, old.sender_name, old.content);
+    END;
+
+    CREATE TRIGGER IF NOT EXISTS messages_au AFTER UPDATE ON messages BEGIN
+      INSERT INTO messages_fts(messages_fts, rowid, stream_name, topic, sender_name, content)
+      VALUES('delete', old.id, old.stream_name, old.topic, old.sender_name, old.content);
+      INSERT INTO messages_fts(rowid, stream_name, topic, sender_name, content)
+      VALUES (new.id, new.stream_name, new.topic, new.sender_name, new.content);
+    END;
+  `);
+}
+
+function getState(db: Database, key: string): string | null {
+  const row = db.query("SELECT value FROM loader_state WHERE key = ?").get(key) as any;
+  return row?.value || null;
+}
+
+function setState(db: Database, key: string, value: string) {
+  db.prepare(`
+    INSERT INTO loader_state (key, value, updated_at)
+    VALUES (?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+    ON CONFLICT(key) DO UPDATE SET
+      value = excluded.value,
+      updated_at = excluded.updated_at
+  `).run(key, value);
+}
+
+function getLastGlobalMessageId(db: Database): number | null {
+  const stateValue = getState(db, STATE_LAST_MESSAGE_ID);
+  if (stateValue) {
+    const parsed = Number.parseInt(stateValue, 10);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+
+  const row = db.query("SELECT MAX(id) as max_id FROM messages").get() as any;
   return row?.max_id || null;
 }
 
 function insertStream(db: Database, stream: ZulipStream) {
   db.prepare(`
-    INSERT OR REPLACE INTO streams (id, name, description, is_web_public)
+    INSERT INTO streams (id, name, description, is_web_public)
     VALUES (?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      name = excluded.name,
+      description = excluded.description,
+      is_web_public = excluded.is_web_public
   `).run(stream.stream_id, stream.name, stream.description, stream.is_web_public ? 1 : 0);
 }
 
 function insertMessages(db: Database, messages: ZulipMessage[]) {
   const insert = db.prepare(`
-    INSERT OR REPLACE INTO messages 
-    (id, stream_id, stream_name, topic, sender_id, sender_name, sender_email, content, timestamp, created_at, reactions)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO messages
+    (id, stream_id, stream_name, topic, sender_id, sender_name, sender_email, content,
+     timestamp, created_at, reactions, last_edit_timestamp, last_moved_timestamp)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      stream_id = excluded.stream_id,
+      stream_name = excluded.stream_name,
+      topic = excluded.topic,
+      sender_id = excluded.sender_id,
+      sender_name = excluded.sender_name,
+      sender_email = excluded.sender_email,
+      content = excluded.content,
+      timestamp = excluded.timestamp,
+      created_at = excluded.created_at,
+      reactions = excluded.reactions,
+      last_edit_timestamp = excluded.last_edit_timestamp,
+      last_moved_timestamp = excluded.last_moved_timestamp
   `);
   
   for (const msg of messages) {
     const createdAt = new Date(msg.timestamp * 1000).toISOString();
     const reactions = msg.reactions?.length ? JSON.stringify(msg.reactions) : null;
+    const streamName = typeof msg.display_recipient === "string" ? msg.display_recipient : "";
     
     insert.run(
       msg.id,
       msg.stream_id,
-      msg.display_recipient,
+      streamName,
       msg.subject,
       msg.sender_id,
       msg.sender_full_name,
@@ -199,8 +341,18 @@ function insertMessages(db: Database, messages: ZulipMessage[]) {
       msg.content,
       msg.timestamp,
       createdAt,
-      reactions
+      reactions,
+      msg.last_edit_timestamp || null,
+      msg.last_moved_timestamp || null
     );
+  }
+}
+
+function deleteMessages(db: Database, messageIds: number[]) {
+  if (messageIds.length === 0) return;
+  const del = db.prepare("DELETE FROM messages WHERE id = ?");
+  for (const id of messageIds) {
+    del.run(id);
   }
 }
 
@@ -221,18 +373,138 @@ function updateStreamCounts(db: Database) {
   `);
 }
 
-async function downloadWithApi(creds: Credentials, dbPath: string, resume: boolean) {
+function indexedMessages(messages: ZulipMessage[], publicStreamIds: Set<number>): ZulipMessage[] {
+  return messages.filter(msg => publicStreamIds.has(msg.stream_id));
+}
+
+function ensureFtsSynced(db: Database) {
+  const msgCount = db.query("SELECT COUNT(*) as cnt FROM messages").get() as any;
+  const ftsCount = db.query("SELECT COUNT(*) as cnt FROM messages_fts").get() as any;
+  if (msgCount.cnt !== ftsCount.cnt) {
+    console.log(`Rebuilding FTS index (${ftsCount.cnt} indexed rows for ${msgCount.cnt} messages)...`);
+    db.exec("INSERT INTO messages_fts(messages_fts) VALUES('rebuild')");
+  }
+}
+
+async function registerEventQueue(creds: Credentials, db: Database) {
+  const result = await apiRequest("/register", creds, {
+    event_types: JSON.stringify(["message", "update_message", "delete_message", "reaction", "stream"]),
+    fetch_event_types: JSON.stringify([]),
+    all_public_streams: "true",
+    apply_markdown: "true",
+    client_capabilities: JSON.stringify({
+      bulk_message_deletion: true,
+      empty_topic_name: true,
+      notification_settings_null: true,
+    }),
+    idle_queue_timeout: String(7 * 24 * 60 * 60),
+  }, "POST");
+
+  if (result.queue_id) {
+    setState(db, STATE_EVENT_QUEUE_ID, result.queue_id);
+    setState(db, STATE_LAST_EVENT_ID, String(result.last_event_id ?? -1));
+    console.log("Registered Zulip event queue for edit/delete tracking.");
+  }
+}
+
+async function ensureEventQueue(creds: Credentials, db: Database) {
+  if (!getState(db, STATE_EVENT_QUEUE_ID) || getState(db, STATE_LAST_EVENT_ID) === null) {
+    await registerEventQueue(creds, db);
+  }
+}
+
+async function applyQueuedEvents(creds: Credentials, db: Database, publicStreamIds: Set<number>) {
+  const queueId = getState(db, STATE_EVENT_QUEUE_ID);
+  let lastEventId = getState(db, STATE_LAST_EVENT_ID);
+
+  if (!queueId || lastEventId === null) {
+    await registerEventQueue(creds, db);
+    return;
+  }
+
+  let applied = 0;
+
+  while (true) {
+    let result: any;
+    try {
+      result = await apiRequest("/events", creds, {
+        queue_id: queueId,
+        last_event_id: lastEventId,
+        dont_block: "true",
+      });
+    } catch (error: any) {
+      console.warn(`Could not continue Zulip event queue (${error.message}); registering a new queue.`);
+      await registerEventQueue(creds, db);
+      return;
+    }
+
+    const events = result.events || [];
+    if (events.length === 0) break;
+
+    const directMessages: ZulipMessage[] = [];
+    const refreshIds = new Set<number>();
+    const deleteIds = new Set<number>();
+
+    for (const event of events) {
+      if (event.type === "message" && event.message) {
+        directMessages.push(event.message);
+      } else if (event.type === "delete_message") {
+        for (const id of event.message_ids || []) deleteIds.add(id);
+      } else if (event.type === "update_message") {
+        if (event.message_id) refreshIds.add(event.message_id);
+        for (const id of event.message_ids || []) refreshIds.add(id);
+      } else if (event.type === "reaction" && event.message_id) {
+        refreshIds.add(event.message_id);
+      }
+      lastEventId = String(event.id);
+    }
+
+    const refreshedMessages = await getMessagesByIds(creds, [...refreshIds]);
+    const refreshedIds = new Set(refreshedMessages.map(msg => msg.id));
+    for (const id of refreshIds) {
+      if (!refreshedIds.has(id)) deleteIds.add(id);
+    }
+
+    const upserts = [
+      ...indexedMessages(directMessages, publicStreamIds),
+      ...indexedMessages(refreshedMessages, publicStreamIds),
+    ];
+    for (const msg of refreshedMessages) {
+      if (!publicStreamIds.has(msg.stream_id)) deleteIds.add(msg.id);
+    }
+
+    db.exec("BEGIN");
+    try {
+      insertMessages(db, upserts);
+      deleteMessages(db, [...deleteIds]);
+      setState(db, STATE_LAST_EVENT_ID, lastEventId);
+      db.exec("COMMIT");
+    } catch (error) {
+      db.exec("ROLLBACK");
+      throw error;
+    }
+
+    applied += events.length;
+  }
+
+  if (applied > 0) {
+    console.log(`Applied ${applied} queued Zulip event(s).`);
+  }
+}
+
+async function downloadWithApi(creds: Credentials, dbPath: string, appendMode: boolean) {
   console.log("Testing connection...");
   const allStreams = await getStreams(creds);
   console.log(`Found ${allStreams.length} total streams`);
   
   // Filter to only web-public streams (no private channels)
   const streams = allStreams.filter(s => s.is_web_public);
+  const publicStreamIds = new Set(streams.map(s => s.stream_id));
   console.log(`Filtering to ${streams.length} PUBLIC streams only (skipping ${allStreams.length - streams.length} private)`);
   
   let db: Database;
-  if (resume && existsSync(dbPath)) {
-    console.log(`Resuming from existing database: ${dbPath}`);
+  if (appendMode && existsSync(dbPath)) {
+    console.log(`Opening existing database for incremental update: ${dbPath}`);
     db = openDatabaseForResume(dbPath);
   } else {
     console.log(`Creating fresh database: ${dbPath}`);
@@ -246,75 +518,76 @@ async function downloadWithApi(creds: Credentials, dbPath: string, resume: boole
   
   let totalMessages = 0;
   
-  // Download messages from each stream
+  if (appendMode && existsSync(dbPath)) {
+    await applyQueuedEvents(creds, db, publicStreamIds);
+  }
+  await ensureEventQueue(creds, db);
+
+  // Download messages globally across public channels, then keep only web-public streams.
   console.log("\n" + "=".repeat(60));
-  console.log("Starting download of public streams...");
+  console.log(appendMode ? "Starting incremental Zulip message sync..." : "Starting fresh Zulip message download...");
   console.log("=".repeat(60) + "\n");
-  
-  for (let i = 0; i < streams.length; i++) {
-    const stream = streams[i];
-    const progress = `[${i + 1}/${streams.length}]`;
-    const startTime = Date.now();
-    
-    // Get anchor for resume
-    let anchor: string | number = "oldest";
-    if (resume) {
-      const lastId = getLastMessageId(db, stream.stream_id);
-      if (lastId) {
-        anchor = lastId;
-        console.log(`${progress} #${stream.name} - resuming from message ${lastId}`);
-      } else {
-        console.log(`${progress} #${stream.name} - starting fresh`);
-      }
-    } else {
-      console.log(`${progress} #${stream.name}`);
+
+  const startTime = Date.now();
+  let anchor: string | number = "oldest";
+  let includeAnchor = true;
+  if (appendMode) {
+    const lastId = getLastGlobalMessageId(db);
+    if (lastId) {
+      anchor = lastId;
+      includeAnchor = false;
+      console.log(`Resuming from global message cursor ${lastId}`);
     }
-    
-    let streamMessages = 0;
-    let foundNewest = false;
-    let batchCount = 0;
-    
-    while (!foundNewest) {
-      try {
-        const result = await getMessages(creds, stream.stream_id, anchor, 1000);
-        batchCount++;
-        
-        if (result.messages.length === 0) {
-          break;
-        }
-        
-        db.exec("BEGIN");
-        insertMessages(db, result.messages);
-        db.exec("COMMIT");
-        
-        streamMessages += result.messages.length;
-        anchor = result.messages[result.messages.length - 1].id;
-        foundNewest = result.found_newest;
-        
-        // Show progress with batch info
-        process.stdout.write(`\r        ${streamMessages.toLocaleString()} messages (batch ${batchCount})...`);
-        
-        // Rate limit
-        await Bun.sleep(100);
-      } catch (error: any) {
-        console.error(`\n        Error: ${error.message}`);
-        db.exec("ROLLBACK");
+  }
+
+  let foundNewest = false;
+  let batchCount = 0;
+
+  while (!foundNewest) {
+    let inTransaction = false;
+    try {
+      const result = await getPublicMessages(creds, anchor, 1000, includeAnchor);
+      includeAnchor = false;
+      batchCount++;
+
+      if (result.messages.length === 0) {
         break;
       }
+
+      const indexed = indexedMessages(result.messages, publicStreamIds);
+      const lastMessageId = result.messages[result.messages.length - 1].id;
+
+      db.exec("BEGIN");
+      inTransaction = true;
+      insertMessages(db, indexed);
+      setState(db, STATE_LAST_MESSAGE_ID, String(lastMessageId));
+      db.exec("COMMIT");
+      inTransaction = false;
+
+      totalMessages += indexed.length;
+      anchor = lastMessageId;
+      foundNewest = result.found_newest;
+
+      process.stdout.write(`\r        ${totalMessages.toLocaleString()} indexed messages (batch ${batchCount}, cursor ${anchor})...`);
+
+      await Bun.sleep(100);
+    } catch (error: any) {
+      console.error(`\n        Error: ${error.message}`);
+      if (inTransaction) db.exec("ROLLBACK");
+      break;
     }
-    
-    const elapsed = ((Date.now() - startTime) / 1000).toFixed(1);
-    console.log(`\r        ✓ ${streamMessages.toLocaleString()} messages in ${elapsed}s`);
-    totalMessages += streamMessages;
   }
+
+  const elapsed = ((Date.now() - startTime) / 1000).toFixed(1);
+  console.log(`\r        ✓ ${totalMessages.toLocaleString()} indexed messages in ${elapsed}s`);
   
   console.log("\n" + "=".repeat(60));
   
-  console.log("\nBuilding FTS index...");
-  db.exec("INSERT INTO messages_fts(messages_fts) VALUES('rebuild')");
-  
+  ensureFtsSynced(db);
   createIndexes(db);
   updateStreamCounts(db);
+  setState(db, STATE_LAST_SUCCESSFUL_RUN, new Date().toISOString());
+  await ensureEventQueue(creds, db);
   
   // Print stats
   const msgCount = db.query("SELECT COUNT(*) as cnt FROM messages").get() as any;
@@ -356,8 +629,9 @@ Options:
   --email <email>      Your chat.fhir.org email
   --api-key <key>      Your Zulip API key
   --cred-file <path>   Path to zuliprc-style credentials file
-  --output <file>      Output database path (default: fhir_chat.db)
-  --resume             Resume interrupted download
+  --output <file>      Output database path (default: zulip/data.db)
+  --resume             Resume interrupted download / append new messages
+  --incremental        Append new messages and apply queued edit/delete events
   --help               Show this help
 
 To get API credentials:
@@ -376,12 +650,13 @@ To get API credentials:
       "cred-file": { type: "string" },
       output: { type: "string", default: new URL("./data.db", import.meta.url).pathname },
       resume: { type: "boolean", default: false },
+      incremental: { type: "boolean", default: false },
       browser: { type: "boolean", default: false },
     },
   });
   
   const dbPath = values.output as string;
-  const resume = values.resume as boolean;
+  const appendMode = (values.resume as boolean) || (values.incremental as boolean);
   
   // Determine credentials
   let creds: Credentials | null = null;
@@ -393,7 +668,7 @@ To get API credentials:
   }
   
   if (creds) {
-    await downloadWithApi(creds, dbPath, resume);
+    await downloadWithApi(creds, dbPath, appendMode);
   } else if (values.browser) {
     await downloadWithBrowser(dbPath);
   } else {
@@ -402,8 +677,9 @@ To get API credentials:
     console.error("  bun run src/download.ts --cred-file <path>");
     console.error("  bun run src/download.ts --browser  (for public streams only)");
     console.error("\nOptions:");
-    console.error("  --output <file>   Output database path (default: fhir_chat.db)");
-    console.error("  --resume          Resume interrupted download");
+    console.error("  --output <file>   Output database path (default: zulip/data.db)");
+    console.error("  --resume          Resume interrupted download / append new messages");
+    console.error("  --incremental     Append new messages and apply queued edit/delete events");
     process.exit(1);
   }
 }

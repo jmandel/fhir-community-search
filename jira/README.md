@@ -25,6 +25,9 @@ This outputs a complete markdown document with ALL fields, the full description,
 # 1. Download all issues (requires authenticated session cookie)
 bun run jira:download --cookie "JSESSIONID=xxx; seraph.rememberme.cookie=xxx"
 
+# Later: incrementally update existing database
+bun run jira:download --cookie-file jira-cookie.txt --incremental
+
 # 2. Search issues
 bun run jira:search fts "Patient identifier"
 bun run jira:search snapshot FHIR-43499
@@ -101,9 +104,35 @@ bun run jira:search ballot 89190 --status Applied
 2. Open DevTools (F12) → Network tab
 3. Refresh the page
 4. Find any request to jira.hl7.org, copy the `Cookie` header value
-5. Save to `cookies.txt` or pass via `--cookie` flag
+5. Save to `jira-cookie.txt` or pass via `--cookie` flag
 
 Required cookies: `JSESSIONID`, `seraph.rememberme.cookie`
+
+The downloader accepts either a raw Cookie header, a `Cookie:` header line, or
+browser "copy as cURL" output. If `--cookie` and `--cookie-file` are omitted,
+it uses the first existing default cookie file: `jira-cookie.txt`, then the
+older generic `cookies.txt`. Keep local cookie files out of git.
+
+## Incremental Updates
+
+Use `--incremental` after an initial database has been created:
+
+```bash
+bun run jira:download --cookie-file jira-cookie.txt --incremental
+```
+
+The loader stores its cursor in `loader_state`. Each successful incremental run
+uses HL7 Jira Server's `/rest/api/2/search` endpoint with JQL like:
+
+```sql
+project=FHIR
+AND updated >= "<last successful run minus overlap>"
+AND updated < "<this run started>"
+ORDER BY updated ASC, key ASC
+```
+
+Updated issues are upserted by key, and the affected FTS rows are refreshed by
+SQLite rowid. The default overlap is 2 hours; adjust with `--overlap-hours`.
 
 ## Database Schema
 
@@ -201,6 +230,11 @@ Each issue document contains:
 
 FTS5 virtual table indexing: `key`, `summary`, `description`, `specification`, `work_group`, `related_artifacts`, `resolution_description`, `labels`, `comments_text`
 
+This table is contentless (`content=''`) to keep the database smaller. Its
+columns are searchable but not readable; selecting `issues_fts.key` or
+`issues_fts.summary` returns `NULL`. Join search hits back to `issues` with
+`issues.rowid = issues_fts.rowid`.
+
 ## SQL Query Examples
 
 ### Basic Queries
@@ -254,10 +288,10 @@ WHERE json_extract(data, '$.selected_ballot') LIKE '%BALLOT-89190%'
 -- Ballot + FTS (use the fts table)
 SELECT i.key, json_extract(i.data, '$.summary') as summary
 FROM issues_fts fts
-JOIN issues i ON i.key = fts.key
+JOIN issues i ON i.rowid = fts.rowid
 WHERE issues_fts MATCH 'Patient identifier'
   AND json_extract(i.data, '$.selected_ballot') LIKE '%BALLOT-89190%'
-ORDER BY rank
+ORDER BY fts.rank
 LIMIT 20;
 
 -- Breaking changes in a specific version
@@ -341,24 +375,24 @@ LIMIT 20;
 -- Basic FTS
 SELECT i.key, json_extract(i.data, '$.summary') as summary
 FROM issues_fts fts
-JOIN issues i ON i.key = fts.key  
+JOIN issues i ON i.rowid = fts.rowid
 WHERE issues_fts MATCH 'Patient AND identifier'
-ORDER BY rank
+ORDER BY fts.rank
 LIMIT 20;
 
 -- FTS with phrase
 SELECT i.key, json_extract(i.data, '$.summary') as summary
 FROM issues_fts fts
-JOIN issues i ON i.key = fts.key
+JOIN issues i ON i.rowid = fts.rowid
 WHERE issues_fts MATCH '"breaking change"'
-ORDER BY rank;
+ORDER BY fts.rank;
 
 -- FTS in specific column
 SELECT i.key, json_extract(i.data, '$.summary') as summary  
 FROM issues_fts fts
-JOIN issues i ON i.key = fts.key
+JOIN issues i ON i.rowid = fts.rowid
 WHERE issues_fts MATCH 'description:security'
-ORDER BY rank;
+ORDER BY fts.rank;
 ```
 
 ## Key Status Values

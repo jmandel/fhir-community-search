@@ -5,6 +5,12 @@
     "jira:download": "bun run jira/download.ts",
     "jira:search": "bun run jira/search.ts",
     "zulip:download": "bun run zulip/download.ts",
-    "zulip:search": "bun run zulip/search.ts"
+    "zulip:search": "bun run zulip/search.ts",
+    "spec:sync": "bun run spec/sync.ts",
+    "spec:locate": "bun run spec/locate.ts",
+    "spec:resolve": "bun run spec/locate.ts resolve",
+    "spec:list": "bun run spec/locate.ts list",
+    "spec:gc": "bun run spec/locate.ts gc",
+    "spec:grep": "bun run spec/locate.ts grep"
   }
 }

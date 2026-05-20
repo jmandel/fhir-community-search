@@ -8,6 +8,7 @@ Local full-text search tools for FHIR community knowledge sources.
 |--------|----------|--------|
 | **Jira** | `jira/` | HL7 FHIR specification issues (jira.hl7.org) - 48k+ issues |
 | **Zulip** | `zulip/` | FHIR community chat (chat.fhir.org) - 1M+ messages |
+| **Spec** | `spec/` | FHIR core and IG package/source locator |
 
 Each source has its own README with:
 - Full database schema
@@ -46,6 +47,17 @@ Before searching:
 Then search iteratively, trying multiple phrasings. Snapshot promising threads to read full conversations. Report back findings relevant to the research question.
 ```
 
+**For spec research:**
+```
+Research question: [YOUR QUESTION HERE]
+
+Before searching:
+1. Read spec/README.md to understand package catalog sync, source/package resolution, leases, and GC.
+2. Use spec:resolve first when version naming is ambiguous.
+
+Then use spec:locate to get a stable local path and inspect it with rg/git grep. Report whether the path was source, date-matched source, or package fallback.
+```
+
 ### Why This Approach?
 
 - **The READMEs are comprehensive** - they contain schema details, FTS5 query syntax, useful SQL patterns, and domain-specific guidance (key experts, status values, etc.)
@@ -74,12 +86,19 @@ bun run jira:search --help
 bun run zulip:search fts "your query"
 bun run zulip:search snapshot stream "topic"
 bun run zulip:search --help
+
+# Spec
+bun run spec:sync catalog
+bun run spec:resolve core r4
+bun run spec:locate core r4
+bun run spec:list
 ```
 
 ## See Also
 
 - [jira/README.md](jira/README.md) - Complete Jira search documentation
 - [zulip/README.md](zulip/README.md) - Complete Zulip search documentation
+- [spec/README.md](spec/README.md) - FHIR core and IG source/package locator
 
 ---
 
@@ -120,11 +139,22 @@ gh release edit zulip-latest --title "FHIR Community Search - Zulip Data - ${DAT
 ### Updating Data
 
 ```bash
-# Refresh Jira issues (requires session cookies)
+# Initial Jira download (requires session cookies)
 bun run jira:download --cookie "JSESSIONID=xxx; seraph.rememberme.cookie=xxx"
 
-# Refresh Zulip messages (requires API key)
+# Incremental Jira update from the previous successful run
+bun run jira:download --cookie-file jira-cookie.txt --incremental
+
+# Initial Zulip download (requires API key)
 bun run zulip:download --email you@example.com --api-key YOUR_KEY
+
+# Incremental Zulip update from the previous message cursor
+bun run zulip:download --cred-file ~/.zuliprc --incremental
 ```
+
+Jira incremental updates poll HL7 Jira Server's `/rest/api/2/search` with a
+bounded `updated >= ... AND updated < ...` JQL window and a small overlap.
+Zulip incremental updates walk public-channel messages from the stored global
+message ID cursor and maintain FTS incrementally with SQLite triggers.
 
 After updating, create a new release with fresh database snapshots.

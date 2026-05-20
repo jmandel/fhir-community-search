@@ -25,6 +25,9 @@ This outputs the complete thread with ALL messages and full content. This is whe
 # 1. Download all public messages (requires Zulip API credentials)
 bun run zulip:download --email your@email.com --api-key YOUR_API_KEY
 
+# Later: incrementally update existing database
+bun run zulip:download --cred-file ~/.zuliprc --incremental
+
 # 2. Search messages
 bun run zulip:search fts "Patient identifier"
 bun run zulip:search snapshot implementers "Patient identifier"  # <-- FULL thread!
@@ -59,6 +62,26 @@ site=https://chat.fhir.org
 Then use: `bun run zulip:download --cred-file ~/.zuliprc`
 
 **Note:** Only public streams are downloaded. Private channels and DMs are excluded.
+
+## Incremental Updates
+
+Use `--incremental` after an initial database has been created:
+
+```bash
+bun run zulip:download --cred-file ~/.zuliprc --incremental
+```
+
+The loader stores a global Zulip message ID cursor in `loader_state`. Routine
+updates fetch messages after that cursor using the Zulip `GET /messages` API
+with a `channels:public` narrow, then keep only messages from web-public streams
+listed by `/streams`. SQLite FTS triggers keep `messages_fts` current as rows
+are inserted, updated, or deleted, so routine runs no longer rebuild the full
+FTS index.
+
+The loader also registers a Zulip event queue for edit/delete/reaction tracking.
+If the queue is still valid on the next run, queued events are applied before
+new messages are fetched. If Zulip expires the queue, the loader registers a new
+queue and continues with message-ID incremental sync.
 
 ## Database Schema
 
@@ -98,6 +121,10 @@ The SQLite database uses clear column names for easy querying:
 ### `messages_fts` - Full-Text Search Index
 
 FTS5 virtual table indexing: `stream_name`, `topic`, `sender_name`, `content`
+
+Join FTS hits back to `messages` with `messages.rowid = messages_fts.rowid`.
+`messages.id` is an `INTEGER PRIMARY KEY`, so `messages.id = messages.rowid`;
+using `rowid` here keeps the join pattern aligned with Jira.
 
 ## CLI Commands
 
@@ -208,7 +235,7 @@ LIMIT 20;
 SELECT m.id, m.stream_name, m.topic, m.sender_name, 
        substr(m.content, 1, 200) as preview
 FROM messages_fts fts
-JOIN messages m ON m.id = fts.rowid
+JOIN messages m ON m.rowid = fts.rowid
 WHERE messages_fts MATCH 'SMART AND FHIR AND authorization'
 ORDER BY rank
 LIMIT 20;
@@ -216,28 +243,28 @@ LIMIT 20;
 -- FTS with phrase search (exact phrase)
 SELECT m.id, m.stream_name, m.topic, m.sender_name
 FROM messages_fts fts
-JOIN messages m ON m.id = fts.rowid  
+JOIN messages m ON m.rowid = fts.rowid
 WHERE messages_fts MATCH '"access token"'
 LIMIT 20;
 
 -- FTS with prefix matching
 SELECT m.id, m.stream_name, m.topic
 FROM messages_fts fts
-JOIN messages m ON m.id = fts.rowid
+JOIN messages m ON m.rowid = fts.rowid
 WHERE messages_fts MATCH 'valid*'  -- matches validation, validator, validate, etc.
 LIMIT 20;
 
 -- FTS excluding terms
 SELECT m.id, m.stream_name, m.topic, m.sender_name
 FROM messages_fts fts
-JOIN messages m ON m.id = fts.rowid
+JOIN messages m ON m.rowid = fts.rowid
 WHERE messages_fts MATCH 'Patient NOT test'
 LIMIT 20;
 
 -- FTS in specific stream
 SELECT m.id, m.topic, m.sender_name, substr(m.content, 1, 200)
 FROM messages_fts fts
-JOIN messages m ON m.id = fts.rowid
+JOIN messages m ON m.rowid = fts.rowid
 WHERE messages_fts MATCH 'stream_name:implementers AND validation'
 ORDER BY rank
 LIMIT 20;
@@ -407,7 +434,7 @@ Group results by topic to find the most active discussions:
 ```sql
 SELECT stream_name, topic, COUNT(*) as msgs
 FROM messages_fts fts
-JOIN messages m ON m.id = fts.rowid
+JOIN messages m ON m.rowid = fts.rowid
 WHERE messages_fts MATCH 'organization AND (SMART OR backend OR B2B)'
 GROUP BY stream_name, topic
 ORDER BY msgs DESC
@@ -515,7 +542,7 @@ When reading snapshots, pay special attention to posts from:
    ```sql
    SELECT stream_name, topic, COUNT(*) as msgs
    FROM messages_fts fts
-   JOIN messages m ON m.id = fts.rowid
+   JOIN messages m ON m.rowid = fts.rowid
    WHERE messages_fts MATCH 'your search terms'
    GROUP BY stream_name, topic
    ORDER BY msgs DESC

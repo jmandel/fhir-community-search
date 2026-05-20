@@ -1,9 +1,14 @@
 node_modules/
+
+# Generated local data/cache artifacts
 *.db
 *.db-shm
 *.db-wal
-*.log
-cookies.txt
-*.db
 *.db.zst
 *.db.gz
+.cache/
+*.log
+
+# Local auth material; use with --cookie-file, never commit.
+cookies.txt
+jira-cookie.txt
