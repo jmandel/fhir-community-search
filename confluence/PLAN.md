@@ -23,9 +23,9 @@ The goal is to capture the meeting/minutes layer that often records what was act
   - Pagination uses `start` and `limit`.
   - `limit=200` works for metadata-only search.
 - All-page full crawls can use CQL with `expand=body.storage,version,ancestors,space,metadata.labels` in 50-page batches. Confluence Data Center hard-caps CQL body expansions at 50 results, but this is still much faster than one body request per page.
-- Incremental CQL should use lowercase `lastmodified` and a date literal:
-  - `space=FHIRI AND type=page AND lastmodified >= "2026-05-01"`
-  - CQL date precision is coarse enough that the loader should use an overlap window rather than exact `>` semantics.
+- Incremental CQL should use lowercase `lastmodified` and Confluence's supported `yyyy-MM-dd HH:mm` timestamp literal:
+  - `space=FHIRI AND type=page AND lastmodified >= "2026-05-01 00:00" AND lastmodified < "2026-05-20 09:54"`
+  - The loader should still use an overlap window rather than exact `>` semantics because CQL filters at minute precision and because edits near a previous run boundary should be harmlessly rechecked.
 - Full body fetch should be a separate per-page call:
   - `GET /rest/api/content/<id>?expand=body.storage,version,ancestors,space,metadata.labels`
 - `body.storage` is the primary canonical source. It is Confluence storage XML/HTML, preserves macros, and was more reliable in probing.
@@ -182,14 +182,15 @@ WHERE pages_fts MATCH ?;
 
 1. Default to incremental mode for existing databases.
 2. Per space, read `spaces.watermark_date` or derive it from `MAX(version_when)`.
-3. Query with an overlap window, default 2 days:
-   - `lastmodified >= "YYYY-MM-DD"`
+3. Query with an overlap window, default 2 days, and a fixed upper bound captured at run start:
+   - `lastmodified >= "YYYY-MM-DD HH:mm"`
+   - `lastmodified < "YYYY-MM-DD HH:mm"`
 4. Compare manifest `version.number` against local `pages.version_number`.
 5. Fetch body only for new or changed pages.
 6. Do not infer deletions from incremental runs. Deletions need full manifest coverage.
-7. After success, update the watermark to the max observed `version.when`, stored as a date string suitable for CQL.
+7. After success, update the watermark to the max observed `version.when`, stored as a timestamp string suitable for CQL.
 
-The overlap is important because CQL filtering is date-granular and because page edits near the end of a previous run can otherwise be missed.
+The overlap is important because CQL filtering is minute-granular and because page edits near the end of a previous run can otherwise be missed.
 
 ---
 

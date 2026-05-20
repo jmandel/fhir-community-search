@@ -61,6 +61,13 @@ Published snapshots omit `pages.raw_json` to keep the SQLite file smaller. The l
 
 ## Incremental Behavior
 
-Incremental sync queries each space using `lastmodified >= watermark-minus-overlap`, compares remote `version.number` to the local row, and refetches bodies only for new or changed pages. It does not infer deletions; deletion marking requires a full manifest run.
+Incremental sync queries each space using a half-open CQL window:
+
+```cql
+lastmodified >= "watermark-minus-overlap"
+AND lastmodified < "this-run-started"
+```
+
+The bounds use Confluence's supported `yyyy-MM-dd HH:mm` date-time format. The loader keeps the default 2-day overlap, compares remote `version.number` to the local row, and refetches bodies only for new or changed pages. It does not infer deletions; deletion marking requires a full manifest run.
 
 For all-page full crawls, the loader uses CQL search with `body.storage` expansion in 50-page batches. This is Confluence Data Center's practical bulk-body path and is much faster than one page-body request per page. `--request-delay-ms` is an optional pacing delay after each Confluence HTTP request.

@@ -180,8 +180,8 @@ Zulip incremental updates walk public-channel messages from the stored global
 message ID cursor and maintain FTS incrementally with SQLite triggers. The
 Zulip loader omits high-volume bot notification/crawler streams by default; use
 `--include-noisy-streams` only when rebuilding a full archival database.
-Confluence incremental updates query pages modified since each space watermark
-with an overlap window, then refetch bodies only for new or version-changed
-pages.
+Confluence incremental updates query pages in a half-open `lastmodified`
+window, from each space watermark minus overlap up to the current run start,
+then refetch bodies only for new or version-changed pages.
 
 After updating, create a new release with fresh database snapshots.

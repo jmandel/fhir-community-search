@@ -44,6 +44,7 @@ interface SyncOptions {
   reprocessSkipped: boolean;
   requestDelayMs: number;
   since?: string;
+  syncStartedAt: Date;
   spaces: string[];
 }
 
@@ -645,17 +646,47 @@ function getLocalPageState(db: Database, id: string): LocalPageState | null {
   };
 }
 
-function dateOnly(iso: string): string {
-  return iso.slice(0, 10);
+function parseConfluenceDate(value: string): Date {
+  const trimmed = value.trim();
+  if (/^\d{4}-\d{2}-\d{2}T/.test(trimmed)) {
+    const date = new Date(trimmed);
+    if (!Number.isNaN(date.getTime())) return date;
+  }
+
+  const match = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{2}):(\d{2}))?/);
+  if (!match) {
+    throw new Error(`Invalid Confluence CQL date/time: ${value}`);
+  }
+  const [, year, month, day, hour = "00", minute = "00"] = match;
+  return new Date(Date.UTC(
+    Number(year),
+    Number(month) - 1,
+    Number(day),
+    Number(hour),
+    Number(minute),
+  ));
+}
+
+function formatCqlDateTime(value: string | Date): string {
+  const date = typeof value === "string" ? parseConfluenceDate(value) : value;
+  if (Number.isNaN(date.getTime())) {
+    throw new Error(`Invalid Confluence CQL date/time: ${value}`);
+  }
+  const yyyy = date.getUTCFullYear();
+  const mm = String(date.getUTCMonth() + 1).padStart(2, "0");
+  const dd = String(date.getUTCDate()).padStart(2, "0");
+  const hh = String(date.getUTCHours()).padStart(2, "0");
+  const min = String(date.getUTCMinutes()).padStart(2, "0");
+  return `${yyyy}-${mm}-${dd} ${hh}:${min}`;
 }
 
 function subtractDays(dateText: string, days: number): string {
-  const date = new Date(`${dateText.slice(0, 10)}T00:00:00.000Z`);
+  const date = parseConfluenceDate(dateText);
   date.setUTCDate(date.getUTCDate() - days);
-  return date.toISOString().slice(0, 10);
+  return formatCqlDateTime(date);
 }
 
-function getWatermarkDate(db: Database, space: string, overlapDays: number): string | null {
+function getWatermarkStart(db: Database, space: string, overlapDays: number): string | null {
   const spaceRow = db.query("SELECT watermark_date FROM spaces WHERE space_key = ?").get(space) as any;
   const raw = spaceRow?.watermark_date;
   if (raw) return subtractDays(raw, overlapDays);
@@ -666,10 +697,18 @@ function getWatermarkDate(db: Database, space: string, overlapDays: number): str
   return null;
 }
 
-function cqlFor(space: string, since?: string): string {
+function cqlFor(space: string, since?: string, until?: string): string {
   const clauses = [`space=${space}`, "type=page"];
   if (since) clauses.push(`lastmodified >= "${since}"`);
+  if (until) clauses.push(`lastmodified < "${until}"`);
   return clauses.join(" AND ");
+}
+
+function describeCqlWindow(since?: string, until?: string): string {
+  if (since && until) return `(since ${since}, until ${until})`;
+  if (since) return `(since ${since})`;
+  if (until) return `(before ${until})`;
+  return "(all pages)";
 }
 
 async function fetchBody(pageId: string, options: SyncOptions): Promise<ApiPage> {
@@ -738,13 +777,16 @@ async function syncSpace(
   counts: { seen: number; fetched: number; skipped: number; errors: number },
 ) {
   const seenAt = new Date().toISOString();
-  const since = options.since || (!options.full ? getWatermarkDate(db, space, options.overlapDays) || undefined : undefined);
-  const cql = cqlFor(space, since);
+  const since = options.since
+    ? formatCqlDateTime(options.since)
+    : (!options.full ? getWatermarkStart(db, space, options.overlapDays) || undefined : undefined);
+  const until = !options.full ? formatCqlDateTime(options.syncStartedAt) : undefined;
+  const cql = cqlFor(space, since, until);
   let start = 0;
   let maxVersionWhen: string | undefined;
   let lastPageForSpace: ApiPage | undefined;
 
-  console.log(`\n${space}: manifest query ${since ? `(since ${since})` : "(all pages)"}`);
+  console.log(`\n${space}: manifest query ${describeCqlWindow(since, until)}`);
 
   while (remaining.pages === null || remaining.pages > 0) {
     const useBodySearch = !since && !options.fetchExportView;
@@ -809,7 +851,7 @@ async function syncSpace(
   }
 
   if (lastPageForSpace) {
-    upsertSpace(db, lastPageForSpace, maxVersionWhen ? dateOnly(maxVersionWhen) : undefined, options.full);
+    upsertSpace(db, lastPageForSpace, maxVersionWhen ? formatCqlDateTime(maxVersionWhen) : undefined, options.full);
   }
 
   if (options.full && remaining.pages === null) {
@@ -873,7 +915,7 @@ Options:
   --anonymous             Explicitly allow anonymous scraping
   --full                  Full manifest scan; may mark missing pages deleted
   --incremental           Incremental scan (default)
-  --since <YYYY-MM-DD>    Override incremental CQL date
+  --since <date/time>     Override incremental CQL lower bound, e.g. 2026-05-20 or "2026-05-20 09:00"
   --overlap-days <n>      Incremental overlap days. Default: 2
   --limit-pages <n>       Stop after N manifest pages; useful for tests
   --fetch-export-view     Also fetch body.export_view when available
@@ -933,6 +975,7 @@ async function main() {
     reprocessSkipped: values["reprocess-skipped"] as boolean,
     requestDelayMs: Number.parseInt(values["request-delay-ms"] as string, 10),
     since: values.since as string | undefined,
+    syncStartedAt: new Date(),
     spaces: parseSpaceFlags(values.space as string[] | undefined, values.preset as string | undefined),
   };
 
