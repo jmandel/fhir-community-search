@@ -59,7 +59,6 @@ The initial defaults keep published feed scanning narrow, while retaining QAS so
 bun run spec:locate core r4
 bun run spec:locate core latest
 bun run spec:locate hl7.fhir.us.core current
-bun run spec:locate hl7.fhir.uv.extensions.r4 5.3.0 --mode package
 ```
 
 Locate resolves the requested spec/version, materializes files if needed, records a lease, and prints a path:
@@ -72,6 +71,8 @@ Use:
   git -C <path> grep "your text"
 ```
 
+By default, locate prefers source/git when a source repository is known. For FHIR core and most HL7 IG history questions, use plain `spec:locate` and inspect the returned path with `rg`, `git grep`, `git log`, or `git blame`.
+
 Resolution kinds:
 
 | Kind | Meaning |
@@ -80,11 +81,13 @@ Resolution kinds:
 | `date-matched commit` | Published package matched to the source branch before the publication date |
 | `package` | Source could not be located; using the published package artifact |
 
-`auto` mode prefers source when a source repo is known. For FHIR core this means the first locate may clone the large `HL7/fhir` mirror. Progress is printed to stderr. Use `--mode package` when the published package artifact is enough:
+For FHIR core, the first source locate may clone the large `HL7/fhir` mirror. Progress is printed to stderr. Use package mode only when you specifically need the generated published package surface, and verify that the package contains the artifact you need:
 
 ```bash
 bun run spec:locate hl7.fhir.core 6.0.0-ballot3 --mode package
 ```
+
+If a package tree is sparse or lacks the expected generated JSON, use the source path from plain `spec:locate` for history and use canonical published URLs for publication-surface checks.
 
 ## Inspect Without Materializing
 

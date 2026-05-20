@@ -413,7 +413,7 @@ Commands:
 
 Options:
   --cache <path>       Cache directory (default: .cache/fhir-spec-search)
-  --mode <mode>        auto, source, or package (default: auto)
+  --mode <mode>        auto, source, or package (default: auto; prefers source/git when known)
   --lease <duration>   Lease duration for materialized trees (default: 7d; use none to disable expiry)
   --pin                Never expire this materialized tree
   --offline            Do not fetch/update repos or packages
@@ -428,6 +428,9 @@ Examples:
   bun run spec:locate resolve core r6
   bun run spec:locate list hl7.fhir.core
   bun run spec:locate grep core r4 "Bundle.entry"
+
+Use plain locate for history questions. Use --mode package only when you
+specifically need generated published package artifacts.
 `);
 }
 

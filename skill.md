@@ -67,16 +67,16 @@ Search iteratively with multiple phrasings. Snapshot promising threads for full 
 Research question: [YOUR QUESTION]
 
 Before searching:
-1. Read spec/README.md for package catalog sync, locate modes, source/package resolution, leases, and GC
+1. Read spec/README.md for package catalog sync, source resolution, package fallback, leases, and GC
 2. Use spec:resolve/spec:list to understand version names before materializing anything
-3. Use spec:locate to obtain a stable local path, then inspect with rg, jq, git grep, git log, or git blame
+3. Use spec:locate without mode flags to obtain a stable local source path, then inspect with rg, git grep, git log, or git blame
 
 Search current and relevant published versions. Distinguish:
 - source commit date
 - PR merge date
 - Jira resolution/vote date
 - publication date/version where wording first appears
-- package fallback vs date-matched source
+- package fallback vs date-matched source, if locate cannot provide source
 ```
 
 ### Confluence Search Task
@@ -110,11 +110,9 @@ bun run spec:list
 bun run spec:list hl7.fhir.core
 bun run spec:resolve core r4
 bun run spec:locate core r4
-bun run spec:locate hl7.fhir.core 6.0.0-ballot3 --mode package
 
 # Inspect located spec files
 rg "Bundle.entry.resource" <path-from-spec-locate>
-jq -r '.snapshot.element[] | select(.id=="Bundle.entry.resource") | .definition' <path>/StructureDefinition-Bundle.json
 git -C <source-path> log -S "exact phrase" -- source/bundle/structuredefinition-Bundle.xml
 git -C <source-path> blame -- source/bundle/structuredefinition-Bundle.xml
 
@@ -137,9 +135,9 @@ Use this workflow for questions like "when was this language added?", "why did t
 
 1. **Identify the exact artifact and text.**
    - Use `spec:resolve` to pin the requested version.
-   - Use `spec:locate --mode package` for published conformance artifacts and quick release comparisons.
-   - Use `spec:locate` in source mode when you need git history.
-   - Prefer structured files plus `jq` when possible; use `rg` for broad text discovery.
+   - Use plain `spec:locate` first. For FHIR core and most HL7 IGs this should give a source checkout or date-matched source tree; that is the default evidence for history questions.
+   - Inspect source files with `rg`, `git grep`, `git log`, and `git blame`.
+   - Use generated package artifacts only when source cannot be located, when you are checking a published conformance JSON surface, or when source and publication need to be compared explicitly.
 
 2. **Compare versions before explaining causality.**
    - Check the last version without the wording and the first version with it.
@@ -248,7 +246,7 @@ First make sure the local catalog is not just too narrow:
 ```bash
 bun run spec:sync catalog --qas-limit all --package-list-limit all --published-limit all --feed-limit all
 bun run spec:resolve <package-id-or-alias> <version>
-bun run spec:locate <package-id-or-alias> <version> --mode package
+bun run spec:locate <package-id-or-alias> <version>
 ```
 
 If that still fails, search the web for:
@@ -480,7 +478,7 @@ bun run zulip:search snapshot implementers "modeling specific details in FHIR Me
 
 ### Multi-Version Spec Scan
 
-When the question is "when did this wording appear?", script the release boundary instead of eyeballing one version at a time:
+When the question is "when did this wording appear?", script the release boundary instead of eyeballing one version at a time. Start with plain `spec:locate` so the path is source-backed when available:
 
 ```ts
 #!/usr/bin/env bun
@@ -502,8 +500,6 @@ for (const version of versions) {
     "spec/locate.ts",
     "hl7.fhir.core",
     version,
-    "--mode",
-    "package",
   ]);
   const grep = Bun.spawn(["rg", "-l", phrase, path], { stdout: "pipe" });
   const matches = (await new Response(grep.stdout).text()).trim().split("\n").filter(Boolean);
@@ -512,7 +508,7 @@ for (const version of versions) {
 }
 ```
 
-If a package looks incomplete or generated artifacts disagree, fall back to canonical published URLs or source history and say which source was used.
+If locate falls back to a package and the package looks incomplete, use canonical published URLs or source history and say which source was used. Do not force package mode unless you specifically need generated package JSON.
 
 ### Advanced Git History
 
@@ -539,7 +535,7 @@ git -C <source-path> branch --all --contains ce61932
 git -C <source-path> tag --contains ce61932
 ```
 
-When tags or branch names are unreliable, use package-feed publication dates to create date windows, then verify the wording in published packages or canonical release URLs.
+When tags or branch names are unreliable, use package-feed publication dates to create date windows, then verify the wording in source first and in published packages or canonical release URLs only when publication-surface evidence is required.
 
 ## Calibrated Example: Bundle.entry.resource Parameters Rule
 
@@ -549,35 +545,28 @@ This is a useful pattern because the answer is not in one place. The final story
 
 ### Step 1: Find the Current Wording
 
-Start with a package locate because release/package text is faster than cloning `HL7/fhir`:
+Start with source locate. This gives a git worktree when source is known, which keeps history and package-surface checks from getting mixed up:
 
 ```bash
-bun run spec:locate hl7.fhir.core 6.0.0-ballot3 --mode package
-rg -n "Parameters resource if and only if" .cache/fhir-spec-search/trees/package/hl7.fhir.core/6.0.0-ballot3/package
+bun run spec:locate hl7.fhir.core 6.0.0-ballot3
+rg -n "Parameters resource if and only if" <path-from-spec-locate>
 ```
 
-This found the exact sentence in the generated package artifacts:
+This found the exact sentence in source or date-matched source:
 
 ```text
 The Resource for the entry. The purpose/meaning of the resource is determined by the Bundle.type.
 This is allowed to be a Parameters resource if and only if it is referenced by something else within the Bundle that provides context/meaning.
 ```
 
-Use `jq` to avoid being distracted by generated HTML/OpenAPI noise:
-
-```bash
-jq -r '.snapshot.element[] | select(.id=="Bundle.entry.resource") | .definition' \
-  .cache/fhir-spec-search/trees/package/hl7.fhir.core/6.0.0-ballot3/package/StructureDefinition-Bundle.json
-```
-
 ### Step 2: Check Release Boundaries
 
-Compare adjacent major releases/packages:
+Compare adjacent major releases with source locate first:
 
 ```bash
-bun run spec:locate core r4 --mode package
-bun run spec:locate core 4.3.0 --mode package
-bun run spec:locate core r5 --mode package
+bun run spec:locate core r4
+bun run spec:locate core 4.3.0
+bun run spec:locate core r5
 
 curl -fsSL https://hl7.org/fhir/R4/bundle.profile.json \
   | jq -r '.snapshot.element[] | select(.id=="Bundle.entry.resource") | .definition'
@@ -714,4 +703,4 @@ The causal story: the Bundle restriction was a guardrail added as part of the `F
 - **Synthesize cleanly** - present findings as substance, not search mechanics
 - **Separate clocks** - source commit, PR merge, Jira resolution, CI build, and publication can all differ
 - **Prefer exact text for git history** - `git log -S` works best with stable phrases copied from the spec
-- **Use package mode for release comparisons** - `spec:locate --mode package` is faster and avoids cloning large repos when source history is not needed
+- **Use plain spec:locate first** - default source/git resolution avoids mixing historical evidence with generated package artifacts. Use package artifacts only as an explicit publication-surface check or fallback.
