@@ -254,7 +254,7 @@ Common flags:
 - Publish a moving `confluence-latest` GitHub release with `confluence-data.db.gz`, matching `jira-latest` and `zulip-latest`.
 - Extend `scripts/publish-db-releases.sh` so Confluence raw API payloads are stripped, then the DB is vacuumed, WAL-checkpointed, optimized, gzipped, hashed, and uploaded the same way as Jira/Zulip.
 - The release script should verify `COUNT(*)` parity between `pages` and `pages_fts` before packaging.
-- Document local restore and query examples in `confluence/README.md` and `skill.md` after the first complete crawl is published.
+- Document local restore and query examples in `confluence/README.md` and `SKILL.md` after the first complete crawl is published.
 
 ---
 

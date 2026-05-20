@@ -322,7 +322,10 @@ Schema cheat sheet:
 
 - Jira: `issues(key TEXT PRIMARY KEY, data JSON)` plus contentless FTS table `issues_fts(key, summary, description, specification, work_group, related_artifacts, resolution_description, labels, comments_text)`.
 - Zulip: `messages(id, stream_id, stream_name, topic, sender_name, content, timestamp, created_at, ...)`, `streams(id, name, ...)`, plus FTS table `messages_fts(stream_name, topic, sender_name, content)`.
-- Jira JSON fields commonly worth extracting: `summary`, `description`, `status`, `resolution`, `created_at`, `updated_at`, `resolved_at`, `reporter.name`, `work_group`, `related_artifacts`, `selected_ballot`, `raised_in_version`, `applied_for_version`, `resolution_description`, `related_url`, `related_pages`, `comments`.
+- Jira JSON fields commonly worth extracting: `summary`, `description`, `status`, `status_category`, `resolution`, `issue_type`, `created_at`, `updated_at`, `resolved_at`, `reporter.name`, `work_group`, `related_artifacts`, `selected_ballot`, `raised_in_version`, `applied_for_version`, `resolution_description`, `related_url`, `related_pages`, `links`, `comments`.
+- Important Jira JSON gotcha: fields such as `work_group`, `related_artifacts`, `raised_in_version`, and `applied_for_version` are arrays. For exact filters, join `json_each(...)` instead of comparing `json_extract(...)` to a scalar string.
+- Important Jira status gotcha: use `status_category` for Jira's open/done distinction. `resolved_at IS NOT NULL` is broader than "done"; `Resolved - change required` has a resolution date but remains `status_category = 'indeterminate'` until applied or published.
+- Important Jira links note: use the normalized `links` array for traversal. It includes direct custom links such as `duplicate_of`/`related_issues`, standard Jira issue links if exposed by the API, and derived backlinks such as `is duplicated by`.
 - Important Jira FTS gotcha: `issues_fts` is contentless. Its columns are searchable but read back as `NULL`, so join `issues_fts` to `issues` by `rowid`, not by `key`.
 - Important Zulip FTS note: `messages.id` is an `INTEGER PRIMARY KEY`, so it aliases SQLite `messages.rowid`; use `messages.rowid = messages_fts.rowid` in docs/examples to match the Jira join pattern.
 - Important attached-database FTS gotcha: when using `sqlite3 :memory:` with `ATTACH`, keep the FTS table name unaliased in the `MATCH` expression, for example `WHERE issues_fts MATCH 'Parameters'`.
@@ -359,6 +362,47 @@ bun run jira:search sql \
    WHERE issues_fts MATCH 'Parameters Bundle entry'
    ORDER BY fts.rank
    LIMIT 20"
+```
+
+Filter exact Jira array fields, such as responsible work group:
+
+```bash
+bun run jira:search sql \
+  "SELECT i.key,
+          json_extract(i.data, '$.summary') AS summary,
+          json_extract(i.data, '$.status') AS status
+   FROM issues i,
+        json_each(i.data, '$.work_group') wg
+   WHERE lower(wg.value) = 'fhir-i'
+   ORDER BY json_extract(i.data, '$.updated_at') DESC
+   LIMIT 20"
+```
+
+Count unresolved application work for a work group:
+
+```bash
+bun run jira:search sql \
+  "SELECT json_extract(i.data, '$.resolution') AS resolution,
+          COUNT(*) AS n
+   FROM issues i,
+        json_each(i.data, '$.work_group') wg
+   WHERE lower(wg.value) = 'fhir-i'
+     AND json_extract(i.data, '$.status') = 'Resolved - change required'
+   GROUP BY resolution
+   ORDER BY n DESC"
+```
+
+Follow normalized Jira links, including derived backlinks:
+
+```bash
+bun run jira:search sql \
+  "SELECT i.key,
+          json_extract(i.data, '$.summary') AS summary,
+          json_extract(l.value, '$.label') AS link_label
+   FROM issues i,
+        json_each(i.data, '$.links') l
+   WHERE json_extract(l.value, '$.key') = 'FHIR-57372'
+   ORDER BY json_extract(i.data, '$.updated_at') DESC"
 ```
 
 Search Jira comments and extract implementation links:

@@ -4,7 +4,7 @@ Automated triage and analysis of 208 open FHIR-I ballot issues for workgroup mee
 
 ## Prerequisites
 
-See `/skill.md` in the repository root for setup instructions (downloading databases, installing dependencies).
+See `/SKILL.md` in the repository root for setup instructions (downloading databases, installing dependencies).
 
 ## What This Is
 
@@ -66,7 +66,7 @@ One agent read all analyses and organized into meeting quarters with interdepend
 ## Regenerating
 
 Work with an agent that supports subagents and point it at:
-1. `/skill.md` for database setup and search commands
+1. `/SKILL.md` for database setup and search commands
 2. `prompts/` for the pipeline guidance
 
 Adapt the SQL query and prompts for your workgroup's needs.

@@ -14,7 +14,6 @@ import {
   SpecCatalog,
   SpecEntry,
   cachePath,
-  cloneOrUpdateRepo,
   ensureCache,
   ensureDir,
   fetchBytes,
@@ -24,13 +23,12 @@ import {
   loadCatalog,
   parseDuration,
   recordLease,
-  repoMirrorPath,
   resolveCommit,
   resolvePackageId,
   run,
   runPassthrough,
   sanitizeSegment,
-  withLock,
+  withPreparedRepoMirror,
   withLockAsync,
 } from "./lib";
 
@@ -122,15 +120,6 @@ function leaseExpiry(ttlMs: number | null, pinned: boolean): string | null {
   return new Date(Date.now() + ttlMs).toISOString();
 }
 
-function prepareMirror(cacheDir: string, repo: string, offline: boolean): string {
-  const mirror = repoMirrorPath(cacheDir, repo);
-  if (offline) {
-    if (!existsSync(mirror)) throw new Error(`Repo mirror is missing in offline mode: ${mirror}`);
-    return mirror;
-  }
-  return cloneOrUpdateRepo(cacheDir, repo, false);
-}
-
 function materializeSource(
   cacheDir: string,
   entry: SpecEntry,
@@ -143,69 +132,70 @@ function materializeSource(
     throw new Error(`${entry.packageId}#${entry.version} has no known source repo`);
   }
 
-  const mirror = prepareMirror(cacheDir, entry.sourceRepo, offline);
-  if (entry.kind === "qas" || entry.version === "current") {
-    console.error(`Resolving branch head: ${entry.sourceBranch}`);
-  } else if (entry.date) {
-    console.error(`Resolving commit before publication date: ${entry.date}`);
-  } else {
-    console.error(`Resolving source commit from branch: ${entry.sourceBranch}`);
-  }
-  const commit = resolveCommit(
-    mirror,
-    entry.sourceBranch,
-    entry.kind === "qas" || entry.version === "current" ? undefined : entry.date,
-  );
-  const shortCommit = commit.slice(0, 12);
-  const treePath = cachePath(
-    cacheDir,
-    "trees",
-    "source",
-    sanitizeSegment(entry.packageId),
-    `${sanitizeSegment(entry.version)}-${shortCommit}`,
-  );
-  const handle = `source:${entry.packageId}:${entry.version}:${commit}`;
+  const sourceRepo = entry.sourceRepo;
+  const sourceBranch = entry.sourceBranch;
+  const expiresAt = leaseExpiry(ttlMs, pinned);
 
-  if (!existsSync(treePath)) {
-    withLock(cacheDir, handle, () => {
-      if (existsSync(treePath)) return;
+  return withPreparedRepoMirror(cacheDir, sourceRepo, false, offline, (mirror) => {
+    if (entry.kind === "qas" || entry.version === "current") {
+      console.error(`Resolving branch head: ${sourceBranch}`);
+    } else if (entry.date) {
+      console.error(`Resolving commit before publication date: ${entry.date}`);
+    } else {
+      console.error(`Resolving source commit from branch: ${sourceBranch}`);
+    }
+    const commit = resolveCommit(
+      mirror,
+      sourceBranch,
+      entry.kind === "qas" || entry.version === "current" ? undefined : entry.date,
+    );
+    const shortCommit = commit.slice(0, 12);
+    const treePath = cachePath(
+      cacheDir,
+      "trees",
+      "source",
+      sanitizeSegment(entry.packageId),
+      `${sanitizeSegment(entry.version)}-${shortCommit}`,
+    );
+    const handle = `source:${entry.packageId}:${entry.version}:${commit}`;
+
+    if (!existsSync(treePath)) {
       ensureDir(dirname(treePath));
       console.error(`Materializing source worktree: ${treePath}`);
       run("git", ["--git-dir", mirror, "worktree", "add", "--detach", treePath, commit]);
+    } else {
+      console.error(`Using existing source worktree: ${treePath}`);
+    }
+
+    recordLease(cacheDir, {
+      handle,
+      path: treePath,
+      mode: "source",
+      packageId: entry.packageId,
+      version: entry.version,
+      commit,
+      repoMirror: mirror,
+      expiresAt,
+      pinned,
+      resolution: resolutionKind(entry, commit),
     });
-  } else {
-    console.error(`Using existing source worktree: ${treePath}`);
-  }
 
-  const expiresAt = leaseExpiry(ttlMs, pinned);
-  recordLease(cacheDir, {
-    handle,
-    path: treePath,
-    mode: "source",
-    packageId: entry.packageId,
-    version: entry.version,
-    commit,
-    repoMirror: mirror,
-    expiresAt,
-    pinned,
-    resolution: resolutionKind(entry, commit),
+    return {
+      packageId: entry.packageId,
+      requestedVersion,
+      resolvedVersion: entry.version,
+      mode: "source",
+      resolution: resolutionKind(entry, commit),
+      path: treePath,
+      repo: sourceRepo,
+      branch: sourceBranch,
+      commit,
+      leaseHandle: handle,
+      leaseExpiresAt: expiresAt,
+      pinned,
+      provenance: entry.provenance,
+    };
   });
-
-  return {
-    packageId: entry.packageId,
-    requestedVersion,
-    resolvedVersion: entry.version,
-    mode: "source",
-    resolution: resolutionKind(entry, commit),
-    path: treePath,
-    repo: entry.sourceRepo,
-    branch: entry.sourceBranch,
-    commit,
-    leaseHandle: handle,
-    leaseExpiresAt: expiresAt,
-    pinned,
-    provenance: entry.provenance,
-  };
 }
 
 async function materializePackage(
@@ -225,9 +215,10 @@ async function materializePackage(
   const treeRoot = cachePath(cacheDir, "trees", "package", sanitizeSegment(entry.packageId), sanitizeSegment(entry.version));
   const handle = `package:${entry.packageId}:${entry.version}:${entry.packageUrl}`;
 
-  if (!existsSync(treeRoot)) {
-    await withLockAsync(cacheDir, handle, async () => {
-      if (existsSync(treeRoot)) return;
+  const expiresAt = leaseExpiry(ttlMs, pinned);
+
+  await withLockAsync(cacheDir, handle, async () => {
+    if (!existsSync(treeRoot)) {
       ensureDir(packageRoot);
       if (!existsSync(tgzPath)) {
         if (offline) {
@@ -248,23 +239,23 @@ async function materializePackage(
       ensureDir(dirname(treeRoot));
       rmSync(treeRoot, { recursive: true, force: true });
       renameSync(tmp, treeRoot);
+    } else {
+      console.error(`Using existing package tree: ${treeRoot}`);
+    }
+
+    recordLease(cacheDir, {
+      handle,
+      path: treeRoot,
+      mode: "package",
+      packageId: entry.packageId,
+      version: entry.version,
+      expiresAt,
+      pinned,
+      resolution: "package",
     });
-  } else {
-    console.error(`Using existing package tree: ${treeRoot}`);
-  }
+  });
 
   const contentPath = existsSync(join(treeRoot, "package")) ? join(treeRoot, "package") : treeRoot;
-  const expiresAt = leaseExpiry(ttlMs, pinned);
-  recordLease(cacheDir, {
-    handle,
-    path: treeRoot,
-    mode: "package",
-    packageId: entry.packageId,
-    version: entry.version,
-    expiresAt,
-    pinned,
-    resolution: "package",
-  });
 
   return {
     packageId: entry.packageId,

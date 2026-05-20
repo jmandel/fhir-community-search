@@ -51,6 +51,21 @@ interface JiraUser {
   timeZone?: string;
 }
 
+interface IssueRef {
+  key: string;
+  summary?: string | null;
+}
+
+interface NormalizedIssueLink extends IssueRef {
+  source: "duplicate_of" | "related_issues" | "issuelinks";
+  relation: string;
+  direction: "in" | "out";
+  label: string;
+  inward_label?: string;
+  outward_label?: string;
+  derived?: boolean;
+}
+
 // Map Jira custom field IDs to semantic names
 const FIELD_MAP: Record<string, string> = {
   // Ballot & Voting
@@ -254,6 +269,101 @@ async function hydratePagedComments(issue: JiraIssue, cookies: string): Promise<
   return issue;
 }
 
+function issueRefFromJiraIssue(issue: any): IssueRef | null {
+  if (!issue?.key) return null;
+  return {
+    key: issue.key,
+    summary: issue.fields?.summary || null,
+  };
+}
+
+function addLink(links: NormalizedIssueLink[], link: NormalizedIssueLink) {
+  if (!link.key) return;
+
+  const signature = linkSignature(link);
+
+  if (!links.some(existing => linkSignature(existing) === signature)) {
+    links.push(link);
+  }
+}
+
+function linkSignature(link: NormalizedIssueLink): string {
+  return [
+    link.source,
+    link.relation,
+    link.direction,
+    link.label,
+    link.key,
+    link.derived ? "derived" : "direct",
+  ].join("\t");
+}
+
+function buildCustomLinks(
+  source: "duplicate_of" | "related_issues",
+  refs: IssueRef | IssueRef[] | null | undefined
+): NormalizedIssueLink[] {
+  const links: NormalizedIssueLink[] = [];
+  const values = Array.isArray(refs) ? refs : refs ? [refs] : [];
+
+  for (const ref of values) {
+    if (!ref?.key) continue;
+    if (source === "duplicate_of") {
+      addLink(links, {
+        source,
+        relation: "duplicate",
+        direction: "out",
+        label: "duplicates",
+        inward_label: "is duplicated by",
+        outward_label: "duplicates",
+        key: ref.key,
+        summary: ref.summary || null,
+      });
+    } else {
+      addLink(links, {
+        source,
+        relation: "related",
+        direction: "out",
+        label: "relates to",
+        inward_label: "relates to",
+        outward_label: "relates to",
+        key: ref.key,
+        summary: ref.summary || null,
+      });
+    }
+  }
+
+  return links;
+}
+
+function buildStandardIssueLinks(linksField: any[] | null | undefined): NormalizedIssueLink[] {
+  const links: NormalizedIssueLink[] = [];
+
+  for (const link of linksField || []) {
+    const inward = link.inwardIssue;
+    const outward = link.outwardIssue;
+    const target = inward || outward;
+    const ref = issueRefFromJiraIssue(target);
+    if (!ref) continue;
+
+    const direction = inward ? "in" : "out";
+    const inwardLabel = link.type?.inward || "inward link";
+    const outwardLabel = link.type?.outward || "outward link";
+
+    addLink(links, {
+      source: "issuelinks",
+      relation: link.type?.name || "issue link",
+      direction,
+      label: inward ? inwardLabel : outwardLabel,
+      inward_label: inwardLabel,
+      outward_label: outwardLabel,
+      key: ref.key,
+      summary: ref.summary || null,
+    });
+  }
+
+  return links;
+}
+
 /** Extract simple value from Jira field objects */
 function extractValue(val: any): any {
   if (val === null || val === undefined) return null;
@@ -268,12 +378,7 @@ function extractValue(val: any): any {
   if (typeof val === "object") {
     // Issue reference (for related_issues, duplicate_of)
     if (val.key && val.fields) {
-      return {
-        key: val.key,
-        summary: val.fields.summary,
-        status: val.fields.status?.name,
-        type: val.fields.issuetype?.name,
-      };
+      return issueRefFromJiraIssue(val);
     }
     // User object
     if (val.displayName && val.name) {
@@ -303,6 +408,8 @@ function transformIssue(raw: JiraIssue): Record<string, any> {
   doc.summary = f.summary || null;
   doc.description = f.description || null;
   doc.status = extractValue(f.status);
+  doc.status_category = f.status?.statusCategory?.key || null;
+  doc.status_category_name = f.status?.statusCategory?.name || null;
   doc.resolution = extractValue(f.resolution);
   doc.priority = extractValue(f.priority);
   doc.issue_type = extractValue(f.issuetype);
@@ -349,23 +456,6 @@ function transformIssue(raw: JiraIssue): Record<string, any> {
     }));
   }
   
-  // Issue links (standard Jira field)
-  if (f.issuelinks?.length > 0) {
-    doc.issue_links = f.issuelinks.map((link: any) => {
-      const target = link.outwardIssue || link.inwardIssue;
-      const direction = link.outwardIssue ? "outward" : "inward";
-      const relation = direction === "outward" ? link.type?.outward : link.type?.inward;
-      return {
-        relation,
-        direction,
-        target_key: target?.key,
-        target_summary: target?.fields?.summary,
-        target_status: target?.fields?.status?.name,
-      };
-    }).filter((l: any) => l.target_key);
-    if (doc.issue_links.length === 0) doc.issue_links = undefined;
-  }
-  
   // Custom fields - map to semantic names
   for (const [jiraField, semanticName] of Object.entries(FIELD_MAP)) {
     const val = extractValue(f[jiraField]);
@@ -373,6 +463,12 @@ function transformIssue(raw: JiraIssue): Record<string, any> {
       doc[semanticName] = val;
     }
   }
+
+  const links: NormalizedIssueLink[] = [];
+  for (const link of buildStandardIssueLinks(f.issuelinks)) addLink(links, link);
+  for (const link of buildCustomLinks("duplicate_of", doc.duplicate_of)) addLink(links, link);
+  for (const link of buildCustomLinks("related_issues", doc.related_issues)) addLink(links, link);
+  if (links.length > 0) doc.links = links;
   
   return doc;
 }
@@ -517,6 +613,8 @@ Options:
   --incremental          Fetch issues updated since the last successful run
   --since-last           Alias for --incremental
   --overlap-hours <n>    Re-fetch this much overlap for clock/pagination safety (default: ${DEFAULT_OVERLAP_HOURS})
+  --batch-size <n>       Jira REST page size (default: 500)
+  --concurrency <n>      Concurrent Jira page fetches (default: 4; use 1 for strict resume ordering)
   --jql-time-zone <tz>   Override Jira's authenticated user time zone for incremental JQL literals
   --help                 Show this help
 `);
@@ -592,6 +690,102 @@ function rebuildIssueFts(db: Database) {
   }
 }
 
+function inverseLink(link: NormalizedIssueLink, sourceIssue: any): NormalizedIssueLink | null {
+  if (!sourceIssue?.key || link.key === sourceIssue.key) return null;
+
+  const direction = link.direction === "out" ? "in" : "out";
+  const label =
+    direction === "in"
+      ? (link.inward_label || link.label)
+      : (link.outward_label || link.label);
+
+  return {
+    source: link.source,
+    relation: link.relation,
+    direction,
+    label,
+    inward_label: link.inward_label,
+    outward_label: link.outward_label,
+    key: sourceIssue.key,
+    summary: sourceIssue.summary || null,
+    derived: true,
+  };
+}
+
+function sortLinks(links: NormalizedIssueLink[]): NormalizedIssueLink[] {
+  return [...links].sort((a, b) =>
+    [
+      a.derived ? "1" : "0",
+      a.source,
+      a.relation,
+      a.direction,
+      a.key,
+      a.label,
+    ].join("\t").localeCompare([
+      b.derived ? "1" : "0",
+      b.source,
+      b.relation,
+      b.direction,
+      b.key,
+      b.label,
+    ].join("\t"))
+  );
+}
+
+function rebuildDerivedLinks(db: Database) {
+  console.log("Rebuilding derived Jira issue links...");
+
+  const rows = db.query("SELECT key, data FROM issues").all() as any[];
+  const docs = new Map<string, any>();
+  const changed = new Set<string>();
+
+  for (const row of rows) {
+    const doc = JSON.parse(row.data);
+    if (Array.isArray(doc.links)) {
+      const directLinks = doc.links.filter((link: NormalizedIssueLink) => !link.derived);
+      if (directLinks.length !== doc.links.length) changed.add(doc.key);
+      if (directLinks.length > 0) {
+        doc.links = sortLinks(directLinks);
+      } else {
+        delete doc.links;
+      }
+    }
+    docs.set(doc.key, doc);
+  }
+
+  for (const doc of docs.values()) {
+    for (const link of doc.links || []) {
+      if (link.derived || !docs.has(link.key)) continue;
+      const target = docs.get(link.key);
+      const inverse = inverseLink(link, doc);
+      if (!inverse) continue;
+
+      const targetLinks = Array.isArray(target.links) ? target.links : [];
+      const before = targetLinks.length;
+      addLink(targetLinks, inverse);
+      if (targetLinks.length !== before) {
+        target.links = sortLinks(targetLinks);
+        changed.add(target.key);
+      }
+    }
+  }
+
+  if (changed.size === 0) return;
+
+  const update = db.prepare("UPDATE issues SET data = ? WHERE key = ?");
+  db.exec("BEGIN");
+  try {
+    for (const key of changed) {
+      const doc = docs.get(key);
+      update.run(JSON.stringify(doc), key);
+    }
+    db.exec("COMMIT");
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  }
+}
+
 function ensureIssueFtsSynced(db: Database) {
   const issueCount = db.query("SELECT COUNT(*) as cnt FROM issues").get() as any;
   const ftsCount = db.query("SELECT COUNT(*) as cnt FROM issues_fts").get() as any;
@@ -611,6 +805,7 @@ function createIndexes(db: Database) {
   console.log("Creating indexes...");
   // JSON indexes for common queries
   db.exec(`CREATE INDEX IF NOT EXISTS idx_status ON issues(json_extract(data, '$.status'))`);
+  db.exec(`CREATE INDEX IF NOT EXISTS idx_status_category ON issues(json_extract(data, '$.status_category'))`);
   db.exec(`CREATE INDEX IF NOT EXISTS idx_resolution ON issues(json_extract(data, '$.resolution'))`);
   db.exec(`CREATE INDEX IF NOT EXISTS idx_created ON issues(json_extract(data, '$.created_at'))`);
   db.exec(`CREATE INDEX IF NOT EXISTS idx_updated ON issues(json_extract(data, '$.updated_at'))`);
@@ -628,6 +823,8 @@ async function main() {
       incremental: { type: "boolean", default: false },
       "changes-since-last-db-generation": { type: "boolean", default: false },
       "overlap-hours": { type: "string", default: String(DEFAULT_OVERLAP_HOURS) },
+      "batch-size": { type: "string", default: "500" },
+      concurrency: { type: "string", default: "4" },
       "jql-time-zone": { type: "string" },
       jql: { type: "string" },
       help: { type: "boolean", default: false },
@@ -668,9 +865,26 @@ async function main() {
   const resume = values.resume as boolean;
   const dbPath = values.output as string;
   const overlapHours = Number.parseFloat(values["overlap-hours"] as string);
+  const batchSize = Number.parseInt(values["batch-size"] as string, 10);
+  const concurrency = Number.parseInt(values.concurrency as string, 10);
 
   if (!Number.isFinite(overlapHours) || overlapHours < 0) {
     console.error("--overlap-hours must be a non-negative number.");
+    process.exit(1);
+  }
+
+  if (!Number.isInteger(batchSize) || batchSize <= 0) {
+    console.error("--batch-size must be a positive integer.");
+    process.exit(1);
+  }
+
+  if (!Number.isInteger(concurrency) || concurrency <= 0) {
+    console.error("--concurrency must be a positive integer.");
+    process.exit(1);
+  }
+
+  if (resume && concurrency !== 1) {
+    console.error("--resume requires --concurrency 1 because interrupted parallel pages may not be contiguous.");
     process.exit(1);
   }
 
@@ -717,7 +931,7 @@ async function main() {
     db = openDatabaseForResume(dbPath);
     startAt = getResumePoint(db);
     console.log(`Already have ${startAt} issues, resuming from there...`);
-  } else if (sinceLast || values.jql) {
+  } else if (sinceLast || (values.jql && existsSync(dbPath))) {
     console.log(`Opening existing database for updates: ${dbPath}`);
     db = openDatabaseForResume(dbPath);
   } else {
@@ -725,46 +939,67 @@ async function main() {
     db = createDatabase(dbPath);
   }
 
-  const batchSize = 100;
+  console.log(`Downloading issues with batch size ${batchSize}, concurrency ${concurrency}...`);
 
-  console.log("Downloading issues...");
-  
-  while (startAt < total) {
-    let inTransaction = false;
-    try {
-      const response = await fetchBatch(startAt, cookies, jql, batchSize);
-      
-      db.exec("BEGIN");
-      inTransaction = true;
-      for (const issue of response.issues) {
-        insertIssue(db, await hydratePagedComments(issue, cookies));
+  let processed = startAt;
+  let nextOffset = startAt;
+  let stopped = false;
+
+  async function downloadWorker() {
+    while (!stopped) {
+      const offset = nextOffset;
+      if (offset >= total) return;
+      nextOffset += batchSize;
+
+      let inTransaction = false;
+      try {
+        const response = await fetchBatch(offset, cookies, jql, batchSize);
+        const issues: JiraIssue[] = [];
+        for (const issue of response.issues) {
+          issues.push(await hydratePagedComments(issue, cookies));
+        }
+
+        db.exec("BEGIN");
+        inTransaction = true;
+        for (const issue of issues) {
+          insertIssue(db, issue);
+        }
+        db.exec("COMMIT");
+        inTransaction = false;
+
+        processed += response.issues.length;
+        const pct = ((processed / total) * 100).toFixed(1);
+        process.stdout.write(`\r  ${processed}/${total} (${pct}%)`);
+
+        await Bun.sleep(150);
+      } catch (error: any) {
+        console.error(`\nError at ${offset}:`, error.message);
+        if (inTransaction) db.exec("ROLLBACK");
+        stopped = true;
+
+        if (error.message.includes("403") || error.message.includes("401")) {
+          console.error("\n❌ Session expired! Save your progress and get fresh cookies.");
+          console.error(`   Current progress: ${processed}/${total} issues`);
+          console.error(`   Resume with: bun run jira/download.ts --cookie-file cookies.txt --resume --concurrency 1`);
+        }
+
+        throw error;
       }
-      db.exec("COMMIT");
-      inTransaction = false;
-
-      startAt += response.issues.length;
-      const pct = ((startAt / total) * 100).toFixed(1);
-      process.stdout.write(`\r  ${startAt}/${total} (${pct}%)`);
-
-      await Bun.sleep(150);
-    } catch (error: any) {
-      console.error(`\nError at ${startAt}:`, error.message);
-      if (inTransaction) db.exec("ROLLBACK");
-      
-      if (error.message.includes("403") || error.message.includes("401")) {
-        console.error("\n❌ Session expired! Save your progress and get fresh cookies.");
-        console.error(`   Current progress: ${startAt}/${total} issues`);
-        console.error(`   Resume with: bun run jira/download.ts --cookie-file cookies.txt --resume`);
-        break;
-      }
-      
-      await Bun.sleep(2000);
     }
   }
 
+  try {
+    await Promise.all(
+      Array.from({ length: Math.min(concurrency, Math.ceil((total - startAt) / batchSize)) }, () => downloadWorker())
+    );
+  } catch {
+    // downloadWorker already logged the detailed failure.
+  }
+
+  rebuildDerivedLinks(db);
   ensureIssueFtsSynced(db);
   createIndexes(db);
-  if (sinceLast && startAt >= total) {
+  if (sinceLast && processed >= total) {
     setState(db, STATE_JIRA_WATERMARK, incrementalRunStartedAt);
     setState(db, STATE_JIRA_LAST_RUN, incrementalRunStartedAt);
   }
@@ -774,7 +1009,7 @@ async function main() {
 
   console.log("\n\n✅ Done!");
   if (sinceLast) {
-    console.log(`   Updated issues: ${startAt}/${total}`);
+    console.log(`   Updated issues: ${processed}/${total}`);
     console.log(`   Database issues: ${issueCount.cnt}`);
   } else {
     console.log(`   Issues: ${issueCount.cnt}/${total}`);
@@ -786,8 +1021,8 @@ async function main() {
     console.log(`   Get fresh cookies and run with --resume to continue.`);
   }
 
-  if (sinceLast && startAt < total) {
-    console.log(`\n⚠️  Incremental update incomplete! Missing ${total - startAt} issues.`);
+  if (sinceLast && processed < total) {
+    console.log(`\n⚠️  Incremental update incomplete! Missing ${total - processed} issues.`);
     console.log(`   Get fresh cookies and rerun with --since-last.`);
   }
 

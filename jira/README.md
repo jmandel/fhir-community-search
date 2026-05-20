@@ -167,6 +167,8 @@ Each issue document contains:
   
   // Workflow
   "status": "Published",           // Published, Triaged, Applied, etc.
+  "status_category": "done",        // Jira category: done or indeterminate
+  "status_category_name": "Done",   // Display label for status_category
   "resolution": "Persuasive",      // Persuasive, Not Persuasive, etc.
   "priority": "Medium",
   "issue_type": "Change Request",  // Change Request, Technical Correction, Comment, Question
@@ -203,16 +205,27 @@ Each issue document contains:
   "related_pages": ["FHIR-core-patient"],
   "related_sections": "3.2.1",
   
-  // Issue Links (HL7 Jira uses custom fields, not standard issuelinks)
+  // Issue relationship fields from HL7 custom fields
   "related_issues": [
-    { "key": "FHIR-11111", "summary": "...", "status": "Applied", "type": "Change Request" }
+    { "key": "FHIR-11111", "summary": "Related issue title" }
   ],
   "duplicate_of": {  // This issue is a duplicate of another
     "key": "FHIR-99999", 
-    "summary": "The original issue",
-    "status": "Triaged",
-    "type": "Change Request"
+    "summary": "The original issue"
   },
+
+  // Unified issue links, including derived backlinks.
+  "links": [
+    {
+      "source": "duplicate_of",     // duplicate_of, related_issues, or issuelinks
+      "relation": "duplicate",      // duplicate, related, or Jira issue link type
+      "direction": "in",            // in or out, relative to this issue
+      "label": "is duplicated by",  // display label for this side of the link
+      "key": "FHIR-11111",
+      "summary": "Linked issue title",
+      "derived": true               // present for backlinks computed after import
+    }
+  ],
   
   // Comments
   "comments": [
@@ -304,19 +317,23 @@ FROM issues
 WHERE json_extract(data, '$.change_impact') = 'Non-compatible'
   AND json_extract(data, '$.raised_in_version') LIKE '%R6%';
 
--- Issues by work group and status
+-- Issues by work group and status. Array-valued fields need json_each for exact filters.
 SELECT key, json_extract(data, '$.summary') as summary
-FROM issues  
-WHERE json_extract(data, '$.work_group') LIKE '%fhir-i%'
+FROM issues,
+     json_each(data, '$.work_group') wg
+WHERE lower(wg.value) = 'fhir-i'
   AND json_extract(data, '$.status') = 'Triaged'
 ORDER BY json_extract(data, '$.updated_at') DESC;
 ```
 
 ### Analyzing Issue Links & Duplicates
 
-HL7 Jira uses custom fields for issue relationships (not standard Jira `issuelinks`):
-- `related_issues` - array of linked issues
-- `duplicate_of` - the issue this one duplicates
+Use `links` for relationship traversal. It unifies:
+
+- `duplicate_of` - this issue duplicates another issue
+- `related_issues` - manually related FHIR Jira issues
+- standard Jira `issuelinks` if the REST API exposes them
+- derived backlinks, such as `is duplicated by`, computed after import
 
 ```sql
 -- Find issues that are duplicates of another issue
@@ -327,20 +344,22 @@ SELECT
 FROM issues
 WHERE json_extract(data, '$.duplicate_of') IS NOT NULL;
 
--- Find issues with related issues linked
+-- Find any issue with any normalized link
 SELECT 
   key,
   json_extract(data, '$.summary') as summary,
-  json_extract(data, '$.related_issues') as related
+  json_extract(data, '$.links') as links
 FROM issues
-WHERE json_extract(data, '$.related_issues') IS NOT NULL
+WHERE json_extract(data, '$.links') IS NOT NULL
 LIMIT 20;
 
--- Find all issues related to a specific issue
-SELECT key, json_extract(data, '$.summary') as summary
-FROM issues
-WHERE json_extract(data, '$.related_issues') LIKE '%FHIR-12345%'
-   OR json_extract(data, '$.duplicate_of.key') = 'FHIR-12345';
+-- Find all issues linked to a specific issue, including derived backlinks
+SELECT i.key,
+       json_extract(i.data, '$.summary') as summary,
+       json_extract(l.value, '$.label') as label
+FROM issues i,
+     json_each(i.data, '$.links') l
+WHERE json_extract(l.value, '$.key') = 'FHIR-12345';
 ```
 
 ### Statistics
@@ -349,9 +368,10 @@ WHERE json_extract(data, '$.related_issues') LIKE '%FHIR-12345%'
 -- Status distribution
 SELECT 
   json_extract(data, '$.status') as status,
+  json_extract(data, '$.status_category') as category,
   COUNT(*) as count
 FROM issues
-GROUP BY status
+GROUP BY status, category
 ORDER BY count DESC;
 
 -- Resolution distribution for ballot issues
@@ -365,12 +385,20 @@ ORDER BY count DESC;
 
 -- Issues per work group
 SELECT 
-  json_extract(data, '$.work_group') as work_group,
+  wg.value as work_group,
   COUNT(*) as count
-FROM issues
+FROM issues,
+     json_each(data, '$.work_group') wg
 GROUP BY work_group
 ORDER BY count DESC
 LIMIT 20;
+
+-- Issue types
+SELECT json_extract(data, '$.issue_type') as issue_type,
+       COUNT(*) as count
+FROM issues
+GROUP BY issue_type
+ORDER BY count DESC;
 ```
 
 ### Full-Text Search
@@ -406,11 +434,21 @@ ORDER BY fts.rank;
 | `Submitted` | New issue, not yet reviewed |
 | `Triaged` | Categorized, ready for work group review |
 | `Waiting for Input` | Needs more information |
+| `Resolved - change required` | Approved or agreed change not yet applied/published |
 | `Applied` | Change applied to spec source |
 | `Published` | Released in official publication |
 | `Resolved - No Change` | Decided not to change |
 | `Duplicate` | Duplicate of another issue |
 | `Deferred` | Postponed to future version |
+
+Jira's `status_category` is useful for open/closed-style queries:
+
+| Category | Meaning in this dataset |
+|----------|-------------------------|
+| `done` | Applied, Published, Resolved - No Change, Duplicate, Deferred |
+| `indeterminate` | Submitted, Triaged, Waiting for Input, Resolved - change required |
+
+Do not use `resolved_at IS NOT NULL` as an open/closed test. `Resolved - change required` has a resolution date but remains `indeterminate` until the change is applied or published.
 
 ## Key Resolution Values
 
@@ -432,6 +470,59 @@ ORDER BY fts.rank;
 | `Non-substantive` | Editorial/typo fix, no functional change |
 | `Compatible, substantive` | Functional change, backward compatible |
 | `Non-compatible` | Breaking change |
+
+## Issue Types
+
+Common values include:
+
+| Type | Use |
+|------|-----|
+| `Change Request` | Substantive requested change |
+| `Technical Correction` | Non-substantive correction with a clear fix |
+| `Question` | Request for clarification or answer |
+| `Comment` | General ballot/comment feedback |
+
+Use the actual database for current counts:
+
+```bash
+bun run jira:search sql \
+  "SELECT json_extract(data, '$.issue_type') AS issue_type,
+          COUNT(*) AS n
+   FROM issues
+   GROUP BY issue_type
+   ORDER BY n DESC"
+```
+
+## Work Groups
+
+`work_group` is an array. Use `json_each` for exact matching. Common FHIR work group codes include:
+
+- `fhir-i` - FHIR Infrastructure
+- `vocab` - Terminology Infrastructure
+- `oo` - Orders and Observations
+- `pc` - Patient Care
+- `pa` - Patient Administration
+- `mnm` - Modeling and Methodology
+- `security` - Security
+- `pharm` - Pharmacy
+- `cg` - Clinical Genomics
+- `ii` - Imaging Integration
+- `inm` - Infrastructure and Messaging
+- `sd` - Structured Documents
+- `fmg` - FHIR Management Group
+- `us-realm` - US Realm
+
+List current values from the database:
+
+```bash
+bun run jira:search sql \
+  "SELECT wg.value AS work_group,
+          COUNT(*) AS n
+   FROM issues,
+        json_each(data, '$.work_group') wg
+   GROUP BY wg.value
+   ORDER BY n DESC"
+```
 
 ## Custom Field Mapping
 

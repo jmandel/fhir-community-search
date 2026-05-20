@@ -15,6 +15,10 @@ import { dirname, join } from "path";
 export const DEFAULT_CACHE_DIR =
   process.env.FHIR_SPEC_CACHE || join(process.cwd(), ".cache", "fhir-spec-search");
 
+const LOCK_RETRY_MS = 500;
+const LOCK_TIMEOUT_MS = 30 * 60 * 1000;
+const LOCK_STALE_MS = 6 * 60 * 60 * 1000;
+
 export interface SpecEntry {
   packageId: string;
   version: string;
@@ -232,7 +236,15 @@ export function repoMirrorPath(cacheDir: string, fullName: string): string {
   return cachePath(cacheDir, "repos", "github.com", sanitizeSegment(owner), `${sanitizeSegment(repo)}.git`);
 }
 
-export function cloneOrUpdateRepo(cacheDir: string, fullName: string, quiet = true): string {
+export function repoMirrorLockKey(mirror: string): string {
+  return `repo-mirror:${mirror}`;
+}
+
+export function withRepoMirrorLock<T>(cacheDir: string, mirror: string, fn: () => T): T {
+  return withLock(cacheDir, repoMirrorLockKey(mirror), fn);
+}
+
+function cloneOrUpdateRepoUnlocked(cacheDir: string, fullName: string, quiet = true): string {
   ensureCache(cacheDir);
   const mirror = repoMirrorPath(cacheDir, fullName);
   if (existsSync(mirror)) {
@@ -247,6 +259,29 @@ export function cloneOrUpdateRepo(cacheDir: string, fullName: string, quiet = tr
   if (quiet) run("git", ["clone", "--mirror", `https://github.com/${fullName}.git`, mirror]);
   else runWithProgress("git", ["clone", "--mirror", "--progress", `https://github.com/${fullName}.git`, mirror]);
   return mirror;
+}
+
+// Git worktrees share metadata in their bare mirror, so source materialization
+// must serialize all clone/fetch/resolve/worktree operations per mirror.
+export function withPreparedRepoMirror<T>(
+  cacheDir: string,
+  fullName: string,
+  quiet: boolean,
+  offline: boolean,
+  fn: (mirror: string) => T,
+): T {
+  const mirror = repoMirrorPath(cacheDir, fullName);
+  return withRepoMirrorLock(cacheDir, mirror, () => {
+    if (offline) {
+      if (!existsSync(mirror)) throw new Error(`Repo mirror is missing in offline mode: ${mirror}`);
+      return fn(mirror);
+    }
+    return fn(cloneOrUpdateRepoUnlocked(cacheDir, fullName, quiet));
+  });
+}
+
+export function cloneOrUpdateRepo(cacheDir: string, fullName: string, quiet = true): string {
+  return withPreparedRepoMirror(cacheDir, fullName, quiet, false, (mirror) => mirror);
 }
 
 export function branchRef(mirror: string, branch: string): string {
@@ -277,7 +312,8 @@ export function resolveCommit(mirror: string, branch: string, date?: string): st
 export function withLock<T>(cacheDir: string, key: string, fn: () => T): T {
   ensureDir(cachePath(cacheDir, "locks"));
   const lockPath = cachePath(cacheDir, "locks", `${stableHash(key)}.lock`);
-  for (let attempt = 0; attempt < 120; attempt++) {
+  const deadline = Date.now() + LOCK_TIMEOUT_MS;
+  while (Date.now() < deadline) {
     try {
       mkdirSync(lockPath);
       try {
@@ -287,7 +323,8 @@ export function withLock<T>(cacheDir: string, key: string, fn: () => T): T {
       }
     } catch (error: any) {
       if (error?.code !== "EEXIST") throw error;
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500);
+      removeStaleLock(lockPath);
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, LOCK_RETRY_MS);
     }
   }
   throw new Error(`Timed out waiting for lock: ${key}`);
@@ -296,7 +333,8 @@ export function withLock<T>(cacheDir: string, key: string, fn: () => T): T {
 export async function withLockAsync<T>(cacheDir: string, key: string, fn: () => Promise<T>): Promise<T> {
   ensureDir(cachePath(cacheDir, "locks"));
   const lockPath = cachePath(cacheDir, "locks", `${stableHash(key)}.lock`);
-  for (let attempt = 0; attempt < 120; attempt++) {
+  const deadline = Date.now() + LOCK_TIMEOUT_MS;
+  while (Date.now() < deadline) {
     try {
       mkdirSync(lockPath);
       try {
@@ -306,10 +344,20 @@ export async function withLockAsync<T>(cacheDir: string, key: string, fn: () => 
       }
     } catch (error: any) {
       if (error?.code !== "EEXIST") throw error;
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500);
+      removeStaleLock(lockPath);
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, LOCK_RETRY_MS);
     }
   }
   throw new Error(`Timed out waiting for lock: ${key}`);
+}
+
+function removeStaleLock(lockPath: string): void {
+  try {
+    const ageMs = Date.now() - statSync(lockPath).mtimeMs;
+    if (ageMs > LOCK_STALE_MS) rmSync(lockPath, { recursive: true, force: true });
+  } catch (error: any) {
+    if (error?.code !== "ENOENT") throw error;
+  }
 }
 
 export function recordLease(cacheDir: string, lease: Omit<LeaseRecord, "createdAt" | "lastAccessed">): LeaseRecord {
@@ -338,6 +386,15 @@ export function removeLease(cacheDir: string, handle: string): void {
   rmSync(cachePath(cacheDir, "leases", `${stableHash(handle)}.json`), { force: true });
 }
 
+function readLease(cacheDir: string, handle: string): LeaseRecord | null {
+  const path = cachePath(cacheDir, "leases", `${stableHash(handle)}.json`);
+  return existsSync(path) ? readJson<LeaseRecord>(path) : null;
+}
+
+function leaseIsExpired(lease: LeaseRecord, now: number): boolean {
+  return lease.expiresAt !== null && Date.parse(lease.expiresAt) < now;
+}
+
 export function directorySize(path: string): number {
   if (!existsSync(path)) return 0;
   const stat = statSync(path);
@@ -354,26 +411,38 @@ export function gcExpired(cacheDir: string, dryRun: boolean): { removed: LeaseRe
   const removed: LeaseRecord[] = [];
   const kept: LeaseRecord[] = [];
 
-  for (const lease of listLeases(cacheDir)) {
-    const expired = lease.expiresAt !== null && Date.parse(lease.expiresAt) < now;
-    if (lease.pinned || !expired) {
-      kept.push(lease);
-      continue;
-    }
+  for (const listedLease of listLeases(cacheDir)) {
+    const lockKey =
+      listedLease.mode === "source" && listedLease.repoMirror
+        ? repoMirrorLockKey(listedLease.repoMirror)
+        : listedLease.handle;
 
-    removed.push(lease);
-    if (dryRun) continue;
+    const decision = withLock(cacheDir, lockKey, () => {
+      const lease = readLease(cacheDir, listedLease.handle);
+      if (!lease) return { action: "gone" as const };
 
-    if (lease.mode === "source" && lease.repoMirror && existsSync(lease.path)) {
-      try {
-        run("git", ["--git-dir", lease.repoMirror, "worktree", "remove", "--force", lease.path]);
-      } catch {
-        rmSync(lease.path, { recursive: true, force: true });
+      if (lease.pinned || !leaseIsExpired(lease, now)) {
+        return { action: "kept" as const, lease };
       }
-    } else {
-      rmSync(lease.path, { recursive: true, force: true });
-    }
-    removeLease(cacheDir, lease.handle);
+
+      if (!dryRun) {
+        if (lease.mode === "source" && lease.repoMirror && existsSync(lease.path)) {
+          try {
+            run("git", ["--git-dir", lease.repoMirror, "worktree", "remove", "--force", lease.path]);
+          } catch {
+            rmSync(lease.path, { recursive: true, force: true });
+          }
+        } else {
+          rmSync(lease.path, { recursive: true, force: true });
+        }
+        removeLease(cacheDir, lease.handle);
+      }
+
+      return { action: "removed" as const, lease };
+    });
+
+    if (decision.action === "kept") kept.push(decision.lease);
+    if (decision.action === "removed") removed.push(decision.lease);
   }
 
   return { removed, kept };

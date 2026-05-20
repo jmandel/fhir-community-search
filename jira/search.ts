@@ -204,6 +204,12 @@ function renderMarkdown(issue: any): string {
   lines.push(`| Field | Value |`);
   lines.push(`|-------|-------|`);
   lines.push(`| **Status** | ${issue.status || "Unknown"} |`);
+  if (issue.status_category) {
+    const category = issue.status_category_name
+      ? `${issue.status_category} (${issue.status_category_name})`
+      : issue.status_category;
+    lines.push(`| **Status Category** | ${category} |`);
+  }
   lines.push(`| **Resolution** | ${issue.resolution || "Unresolved"} |`);
   lines.push(`| **Priority** | ${issue.priority || "N/A"} |`);
   lines.push(`| **Type** | ${issue.issue_type || "N/A"} |`);
@@ -262,29 +268,25 @@ function renderMarkdown(issue: any): string {
   const commentCount = issue.comments?.length || 0;
   lines.push(`| **Comment Count** | ${commentCount} |`);
   
-  // Issue Links
-  if (issue.issue_links?.length > 0) {
+  // Unified issue links
+  if (issue.links?.length > 0) {
     lines.push(`\n## Issue Links\n`);
-    for (const link of issue.issue_links) {
-      const status = link.target_status ? ` [${link.target_status}]` : "";
-      lines.push(`- **${link.relation}** → [${link.target_key}](https://jira.hl7.org/browse/${link.target_key})${status}`);
-      if (link.target_summary) {
-        lines.push(`  - ${link.target_summary}`);
-      }
+    for (const link of issue.links) {
+      const derived = link.derived ? " _(derived)_" : "";
+      lines.push(`- **${link.label}** [${link.key}](https://jira.hl7.org/browse/${link.key})${derived}: ${link.summary || ""}`);
     }
   }
   
-  // Related Issues (custom field)
-  if (issue.related_issues?.length > 0) {
+  // Related Issues (legacy custom field, present in older databases)
+  if (!issue.links?.length && issue.related_issues?.length > 0) {
     lines.push(`\n## Related Issues\n`);
     for (const rel of issue.related_issues) {
-      const status = rel.status ? ` [${rel.status}]` : "";
-      lines.push(`- [${rel.key}](https://jira.hl7.org/browse/${rel.key})${status}: ${rel.summary || ""}`);  
+      lines.push(`- [${rel.key}](https://jira.hl7.org/browse/${rel.key}): ${rel.summary || ""}`);
     }
   }
   
-  // Duplicate
-  if (issue.duplicate_of) {
+  // Duplicate (legacy custom field, present in older databases)
+  if (!issue.links?.length && issue.duplicate_of) {
     lines.push(`\n## Duplicate Of\n`);
     const dup = issue.duplicate_of;
     lines.push(`[${dup.key}](https://jira.hl7.org/browse/${dup.key}): ${dup.summary || ""}`);
@@ -378,11 +380,23 @@ function showStats(): void {
   // Status breakdown
   console.log(`\nBy Status:`);
   const statuses = db.query(`
-    SELECT json_extract(data, '$.status') as status, COUNT(*) as cnt
-    FROM issues GROUP BY status ORDER BY cnt DESC LIMIT 10
+    SELECT json_extract(data, '$.status') as status,
+           json_extract(data, '$.status_category') as category,
+           COUNT(*) as cnt
+    FROM issues GROUP BY status, category ORDER BY cnt DESC LIMIT 10
   `).all() as any[];
   for (const s of statuses) {
-    console.log(`  ${s.status}: ${s.cnt}`);
+    console.log(`  ${s.status} (${s.category || "unknown"}): ${s.cnt}`);
+  }
+
+  // Issue types
+  console.log(`\nBy Issue Type:`);
+  const issueTypes = db.query(`
+    SELECT json_extract(data, '$.issue_type') as issue_type, COUNT(*) as cnt
+    FROM issues GROUP BY issue_type ORDER BY cnt DESC LIMIT 10
+  `).all() as any[];
+  for (const t of issueTypes) {
+    console.log(`  ${t.issue_type || "Unknown"}: ${t.cnt}`);
   }
   
   // Ballot issues
@@ -412,6 +426,17 @@ function showStats(): void {
   `).all() as any[];
   for (const i of impacts) {
     console.log(`  ${i.impact}: ${i.cnt}`);
+  }
+
+  // Work groups
+  console.log(`\nTop Work Groups:`);
+  const workGroups = db.query(`
+    SELECT wg.value as work_group, COUNT(*) as cnt
+    FROM issues, json_each(data, '$.work_group') wg
+    GROUP BY wg.value ORDER BY cnt DESC LIMIT 10
+  `).all() as any[];
+  for (const wg of workGroups) {
+    console.log(`  ${wg.work_group}: ${wg.cnt}`);
   }
   
   db.close();
