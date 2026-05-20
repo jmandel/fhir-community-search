@@ -17,6 +17,7 @@ import { existsSync } from "fs";
 
 const BASE_URL = "https://jira.hl7.org/rest/api/2/search";
 const ISSUE_URL = "https://jira.hl7.org/rest/api/2/issue";
+const MYSELF_URL = "https://jira.hl7.org/rest/api/2/myself";
 const DEFAULT_OVERLAP_HOURS = 2;
 const DEFAULT_COOKIE_FILES = ["jira-cookie.txt", "cookies.txt"];
 
@@ -44,6 +45,10 @@ interface CommentPage {
   maxResults: number;
   total: number;
   comments: any[];
+}
+
+interface JiraUser {
+  timeZone?: string;
 }
 
 // Map Jira custom field IDs to semantic names
@@ -162,6 +167,34 @@ async function fetchBatch(
   }
 
   return response.json();
+}
+
+async function fetchJiraUserTimeZone(cookies: string): Promise<string> {
+  const response = await fetch(MYSELF_URL, {
+    headers: {
+      Accept: "application/json",
+      Cookie: cookies,
+      "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36",
+    },
+  });
+
+  if (!response.ok) {
+    const text = await response.text();
+    throw new Error(`Could not determine Jira user timezone: HTTP ${response.status}: ${text.slice(0, 200)}`);
+  }
+
+  const user = (await response.json()) as JiraUser;
+  if (!user.timeZone) {
+    throw new Error("Could not determine Jira user timezone: /myself returned no timeZone.");
+  }
+
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: user.timeZone }).format(new Date());
+  } catch {
+    throw new Error(`Could not determine Jira user timezone: invalid timeZone ${JSON.stringify(user.timeZone)}.`);
+  }
+
+  return user.timeZone;
 }
 
 async function fetchAllComments(
@@ -433,17 +466,24 @@ function getLastUpdatedTimestamp(db: Database): string | null {
   return result?.updated_at || null;
 }
 
-function formatJqlDate(value: string | Date): string {
+function formatJqlDate(value: string | Date, timeZone = "UTC"): string {
   const date = typeof value === "string" ? new Date(value) : value;
   if (Number.isNaN(date.getTime())) {
     throw new Error(`Invalid updated_at timestamp: ${value}`);
   }
-  const yyyy = date.getUTCFullYear();
-  const mm = String(date.getUTCMonth() + 1).padStart(2, "0");
-  const dd = String(date.getUTCDate()).padStart(2, "0");
-  const hh = String(date.getUTCHours()).padStart(2, "0");
-  const min = String(date.getUTCMinutes()).padStart(2, "0");
-  return `${yyyy}-${mm}-${dd} ${hh}:${min}`;
+  const formatter = new Intl.DateTimeFormat("en-US", {
+    timeZone,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+  });
+  const parts = Object.fromEntries(
+    formatter.formatToParts(date).map(part => [part.type, part.value])
+  );
+  return `${parts.year}-${parts.month}-${parts.day} ${parts.hour}:${parts.minute}`;
 }
 
 function subtractHours(timestamp: string, hours: number): Date {
@@ -477,6 +517,7 @@ Options:
   --incremental          Fetch issues updated since the last successful run
   --since-last           Alias for --incremental
   --overlap-hours <n>    Re-fetch this much overlap for clock/pagination safety (default: ${DEFAULT_OVERLAP_HOURS})
+  --jql-time-zone <tz>   Override Jira's authenticated user time zone for incremental JQL literals
   --help                 Show this help
 `);
 }
@@ -587,6 +628,8 @@ async function main() {
       incremental: { type: "boolean", default: false },
       "changes-since-last-db-generation": { type: "boolean", default: false },
       "overlap-hours": { type: "string", default: String(DEFAULT_OVERLAP_HOURS) },
+      "jql-time-zone": { type: "string" },
+      jql: { type: "string" },
       help: { type: "boolean", default: false },
     },
   });
@@ -636,7 +679,7 @@ async function main() {
     process.exit(1);
   }
 
-  let jql = "project=FHIR ORDER BY key ASC";
+  let jql = (values.jql as string) || "project=FHIR ORDER BY key ASC";
   const incrementalRunStartedAt = nowIso();
 
   if (sinceLast) {
@@ -654,10 +697,11 @@ async function main() {
       process.exit(1);
     }
     const sinceDate = subtractHours(lastUpdated, overlapHours);
-    const since = formatJqlDate(sinceDate);
-    const until = formatJqlDate(incrementalRunStartedAt);
+    const jqlTimeZone = (values["jql-time-zone"] as string) || await fetchJiraUserTimeZone(cookies);
+    const since = formatJqlDate(sinceDate, jqlTimeZone);
+    const until = formatJqlDate(incrementalRunStartedAt, jqlTimeZone);
     jql = `project=FHIR AND updated >= "${since}" AND updated < "${until}" ORDER BY updated ASC, key ASC`;
-    console.log(`Incremental mode: updated >= "${since}" and < "${until}" (UTC, includes ${overlapHours}h overlap)`);
+    console.log(`Incremental mode: updated >= "${since}" and < "${until}" (${jqlTimeZone}, includes ${overlapHours}h overlap)`);
   }
 
   console.log("Testing connection...");
@@ -673,8 +717,8 @@ async function main() {
     db = openDatabaseForResume(dbPath);
     startAt = getResumePoint(db);
     console.log(`Already have ${startAt} issues, resuming from there...`);
-  } else if (sinceLast) {
-    console.log(`Opening existing database for incremental updates: ${dbPath}`);
+  } else if (sinceLast || values.jql) {
+    console.log(`Opening existing database for updates: ${dbPath}`);
     db = openDatabaseForResume(dbPath);
   } else {
     console.log(`Creating fresh database: ${dbPath}`);

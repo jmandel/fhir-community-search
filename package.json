@@ -4,6 +4,9 @@
   "scripts": {
     "jira:download": "bun run jira/download.ts",
     "jira:search": "bun run jira/search.ts",
+    "confluence:download": "bun run confluence/download.ts",
+    "confluence:sync": "bun run confluence/download.ts",
+    "confluence:search": "bun run confluence/search.ts",
     "zulip:download": "bun run zulip/download.ts",
     "zulip:search": "bun run zulip/search.ts",
     "spec:sync": "bun run spec/sync.ts",

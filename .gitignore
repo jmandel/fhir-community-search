@@ -12,3 +12,4 @@ node_modules/
 # Local auth material; use with --cookie-file, never commit.
 cookies.txt
 jira-cookie.txt
+confluence-cookie.txt

@@ -131,6 +131,10 @@ AND updated < "<this run started>"
 ORDER BY updated ASC, key ASC
 ```
 
+Jira interprets date-time literals in the authenticated user's Jira time zone,
+so the loader reads `/rest/api/2/myself` and formats incremental bounds in that
+time zone. Use `--jql-time-zone <tz>` only to override that detection.
+
 Updated issues are upserted by key, and the affected FTS rows are refreshed by
 SQLite rowid. The default overlap is 2 hours; adjust with `--overlap-hours`.
 

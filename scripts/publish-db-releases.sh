@@ -3,11 +3,12 @@ set -euo pipefail
 
 usage() {
   cat <<'USAGE'
-Usage: scripts/publish-db-releases.sh [all|jira|zulip] [--dry-run] [--no-upload]
+Usage: scripts/publish-db-releases.sh [all|jira|zulip|confluence] [--dry-run] [--no-upload]
 
 Vacuum, gzip, and publish the moving database release assets:
   jira-latest  -> jira-data.db.gz
   zulip-latest -> zulip-data.db.gz
+  confluence-latest -> confluence-data.db.gz
 
 Options:
   --dry-run    Vacuum/compress and print the release commands without uploading.
@@ -25,7 +26,7 @@ no_upload=0
 
 for arg in "$@"; do
   case "$arg" in
-    all|jira|zulip) target="$arg" ;;
+    all|jira|zulip|confluence) target="$arg" ;;
     --dry-run) dry_run=1 ;;
     --no-upload) no_upload=1 ;;
     -h|--help)
@@ -73,6 +74,27 @@ vacuum_db() {
   ' "$db"
 }
 
+prepare_release_db() {
+  local kind="$1"
+  local db="$2"
+  if [[ "$kind" != "confluence" ]]; then
+    return
+  fi
+
+  echo "==> Stripping Confluence raw API payloads"
+  bun -e '
+    import { Database } from "bun:sqlite";
+    const path = Bun.argv[1];
+    const db = new Database(path);
+    const before = db.query("SELECT COUNT(*) AS cnt FROM pages WHERE raw_json IS NOT NULL").get().cnt;
+    if (before) {
+      db.exec("UPDATE pages SET raw_json = NULL WHERE raw_json IS NOT NULL");
+    }
+    db.close();
+    console.log(`${path}: raw_json_stripped=${before}`);
+  ' "$db"
+}
+
 stats_json() {
   local kind="$1"
   local db_path="$2"
@@ -89,7 +111,7 @@ stats_json() {
           (SELECT COUNT(*) FROM issues_fts) AS fts,
           (SELECT MAX(json_extract(data, "$.updated_at")) FROM issues) AS max_updated
       `).get();
-    } else {
+    } else if (kind === "zulip") {
       stats = db.query(`
         SELECT
           (SELECT COUNT(*) FROM messages) AS messages,
@@ -100,6 +122,23 @@ stats_json() {
       if (stats.max_timestamp) {
         stats.max_timestamp_iso = new Date(stats.max_timestamp * 1000).toISOString();
       }
+    } else if (kind === "confluence") {
+      stats = db.query(`
+        SELECT
+          (SELECT COUNT(*) FROM pages WHERE is_deleted = 0) AS pages,
+          (SELECT COUNT(*) FROM pages_fts) AS fts,
+          (SELECT COUNT(DISTINCT space_key) FROM pages WHERE is_deleted = 0) AS spaces,
+          (SELECT MAX(version_when) FROM pages WHERE is_deleted = 0) AS max_updated
+      `).get();
+      stats.by_space = db.query(`
+        SELECT space_key, COUNT(*) AS pages, MAX(version_when) AS max_updated
+        FROM pages
+        WHERE is_deleted = 0
+        GROUP BY space_key
+        ORDER BY pages DESC, space_key
+      `).all();
+    } else {
+      throw new Error(`Unknown kind: ${kind}`);
     }
     const state = db.query("SELECT key, value FROM loader_state ORDER BY key").all();
     db.close();
@@ -115,9 +154,16 @@ assert_counts() {
     const kind = Bun.argv[1];
     const path = Bun.argv[2];
     const db = new Database(path, { readonly: true });
-    const row = kind === "jira"
-      ? db.query("SELECT (SELECT COUNT(*) FROM issues) AS docs, (SELECT COUNT(*) FROM issues_fts) AS fts").get()
-      : db.query("SELECT (SELECT COUNT(*) FROM messages) AS docs, (SELECT COUNT(*) FROM messages_fts) AS fts").get();
+    let row;
+    if (kind === "jira") {
+      row = db.query("SELECT (SELECT COUNT(*) FROM issues) AS docs, (SELECT COUNT(*) FROM issues_fts) AS fts").get();
+    } else if (kind === "zulip") {
+      row = db.query("SELECT (SELECT COUNT(*) FROM messages) AS docs, (SELECT COUNT(*) FROM messages_fts) AS fts").get();
+    } else if (kind === "confluence") {
+      row = db.query("SELECT (SELECT COUNT(*) FROM pages) AS docs, (SELECT COUNT(*) FROM pages_fts) AS fts").get();
+    } else {
+      throw new Error(`Unknown kind: ${kind}`);
+    }
     db.close();
     if (row.docs !== row.fts) {
       throw new Error(`${path}: FTS count mismatch docs=${row.docs} fts=${row.fts}`);
@@ -136,6 +182,8 @@ publish_one() {
     echo "Missing database: $db_path" >&2
     exit 1
   }
+
+  prepare_release_db "$kind" "$db_path"
 
   echo "==> Vacuuming $db_path"
   vacuum_db "$db_path"
@@ -192,5 +240,16 @@ case "$target" in
       zulip-data.db.gz \
       zulip-latest \
       "FHIR Community Search - Zulip Data - ${DATE}"
+    ;;
+esac
+
+case "$target" in
+  all|confluence)
+    publish_one \
+      confluence \
+      confluence/data.db \
+      confluence-data.db.gz \
+      confluence-latest \
+      "FHIR Community Search - Confluence Data - ${DATE}"
     ;;
 esac

@@ -1,6 +1,6 @@
 # Skill: FHIR Community Research
 
-Research HL7 FHIR specification history by triangulating local Jira issues, Zulip community discussions, and FHIR spec/source artifacts. Use this skill when the user asks why or when a FHIR core or IG change happened, who discussed it, which issue/PR/commit caused it, or how wording changed across releases.
+Research HL7 FHIR specification history by triangulating local Jira issues, Zulip community discussions, Confluence WG minutes/pages, and FHIR spec/source artifacts. Use this skill when the user asks why or when a FHIR core or IG change happened, who discussed it, which issue/PR/commit caused it, what a work group decided, or how wording changed across releases.
 
 ## Setup
 
@@ -14,10 +14,11 @@ cd jmandel-fhir-community-search-*
 # https://bun.sh/docs/installation
 bun install
 
-# Download pre-indexed community databases (~380 MB compressed, ~2 GB uncompressed)
-# Use moving "latest" tags maintained per data stream.
+# Download pre-indexed community databases.
+# Sizes vary by stream; use moving "latest" tags maintained per data stream.
 curl -L "https://github.com/jmandel/fhir-community-search/releases/download/jira-latest/jira-data.db.gz" | gzip -dc > jira/data.db
 curl -L "https://github.com/jmandel/fhir-community-search/releases/download/zulip-latest/zulip-data.db.gz" | gzip -dc > zulip/data.db
+curl -L "https://github.com/jmandel/fhir-community-search/releases/download/confluence-latest/confluence-data.db.gz" | gzip -dc > confluence/data.db
 
 # Build a lightweight spec catalog.
 # Defaults include all QAS/package-list metadata and a bounded recent published-feed scan.
@@ -28,13 +29,14 @@ bun run spec:sync catalog
 
 | Source | Content |
 |--------|--------|
-| **Jira** | 48k+ HL7 FHIR specification issues from jira.hl7.org |
-| **Zulip** | 1M+ messages from chat.fhir.org community discussions |
+| **Jira** | 50k+ HL7 FHIR specification issues from jira.hl7.org |
+| **Zulip** | Public-channel messages from chat.fhir.org community discussions |
+| **Confluence** | HL7 WG pages, minutes, agendas, and publication requests from confluence.hl7.org |
 | **Spec** | FHIR core and IG package/source locator based on package-list, package feeds, QAS, and git |
 
 ## Usage
 
-Read `README.md`, `jira/README.md`, `zulip/README.md`, and `spec/README.md` in the repository for detailed command behavior and caveats.
+Read `README.md`, `jira/README.md`, `zulip/README.md`, `confluence/README.md`, and `spec/README.md` in the repository for detailed command behavior and caveats.
 
 For any FHIR research question, search iteratively across all relevant sources:
 
@@ -77,16 +79,30 @@ Search current and relevant published versions. Distinguish:
 - package fallback vs date-matched source
 ```
 
+### Confluence Search Task
+```
+Research question: [YOUR QUESTION]
+
+Before searching:
+1. Read confluence/README.md for scope, page kinds, references, CLI commands, and caveats
+2. Prioritize minutes, agendas, and publication requests when looking for work-group decisions
+
+Search iteratively with full-text and refs queries. Snapshot promising pages to read the actual minutes, agenda, or publication request. Report findings relevant to the research question.
+```
+
 ## Key Commands
 
 ```bash
 # Full-text search
 bun run jira:search fts "your query"
 bun run zulip:search fts "your query"
+bun run confluence:search fts "your query"
 
 # Get full context
 bun run jira:search snapshot FHIR-XXXXX
 bun run zulip:search snapshot stream "topic name"
+bun run confluence:search snapshot PAGE_ID
+bun run confluence:search refs jira FHIR-XXXXX
 
 # Spec catalog and locating files
 bun run spec:sync catalog
@@ -106,10 +122,12 @@ git -C <source-path> blame -- source/bundle/structuredefinition-Bundle.xml
 # to avoid extra back-and-forth:
 # bun run jira:search snapshot FHIR-12345; bun run jira:search snapshot FHIR-67890
 # bun run zulip:search snapshot "stream" "topic A" && bun run zulip:search snapshot "stream" "topic B"
+# bun run confluence:search snapshot 453905263 && bun run confluence:search refs jira FHIR-54993
 
 # Help
 bun run jira:search --help
 bun run zulip:search --help
+bun run confluence:search --help
 bun run spec:locate --help
 ```
 
@@ -144,7 +162,13 @@ Use this workflow for questions like "when was this language added?", "why did t
    - Follow links from Jira comments into Zulip threads and from Zulip bot notifications back to Jira.
    - The default Zulip DB omits high-volume machine-generated notification/crawler streams; use a full `--include-noisy-streams` rebuild only when bot announcements are central evidence.
 
-6. **Triangulate, then report.**
+6. **Search Confluence for work-group minutes and publication requests.**
+   - Search exact issue keys, feature names, canonical URLs, and likely agenda terms.
+   - Use `refs jira FHIR-XXXXX` when you know the tracker key.
+   - Snapshot pages that look like minutes, agendas, or publication requests; these often record what was actually discussed or approved.
+   - Treat Confluence as meeting evidence, distinct from Jira formal disposition and Zulip informal discussion.
+
+7. **Triangulate, then report.**
    - Present a timeline with separate dates for discussion, Jira creation/resolution/vote, source commit, PR merge, and publication.
    - Explain what is firmly evidenced and what is inferred.
    - Mention disagreements, later reversals, and whether the current build still matches the historical rule.
@@ -686,7 +710,7 @@ The causal story: the Bundle restriction was a guardrail added as part of the `F
 
 - **Try multiple phrasings** - FTS is keyword-based, not semantic
 - **Snapshot liberally** - full context reveals insights that snippets miss
-- **Follow references** - issues and threads often link to related discussions
+- **Follow references** - issues, threads, and pages often link to related discussions
 - **Synthesize cleanly** - present findings as substance, not search mechanics
 - **Separate clocks** - source commit, PR merge, Jira resolution, CI build, and publication can all differ
 - **Prefer exact text for git history** - `git log -S` works best with stable phrases copied from the spec
