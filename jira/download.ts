@@ -1,7 +1,7 @@
 /**
- * FHIR Jira Issue Downloader
+ * HL7 Jira Issue Downloader
  * 
- * Downloads all FHIR specification issues from jira.hl7.org and stores them
+ * Downloads selected HL7 Jira issues from jira.hl7.org and stores them
  * as JSON documents in SQLite with full-text search indexes.
  * 
  * Usage:
@@ -20,6 +20,7 @@ const ISSUE_URL = "https://jira.hl7.org/rest/api/2/issue";
 const MYSELF_URL = "https://jira.hl7.org/rest/api/2/myself";
 const DEFAULT_OVERLAP_HOURS = 2;
 const DEFAULT_COOKIE_FILES = ["jira-cookie.txt", "cookies.txt"];
+const DEFAULT_PROJECTS = ["FHIR", "HTA", "UP"];
 
 // Fetch all fields plus issuelinks (not included in *all for some reason)
 const FIELDS = "*all,issuelinks";
@@ -97,6 +98,56 @@ const FIELD_MAP: Record<string, string> = {
   
   // Participation
   "customfield_11000": "in_person_requested_by",
+
+  // UTG / terminology change proposal fields (UP project)
+  "customfield_10410": "urgency",
+  "customfield_10402": "pending_reason",
+  "customfield_10423": "proposal_type",
+  "customfield_10424": "sponsor_approval_date",
+  "customfield_10425": "sponsor",
+  "customfield_10426": "proposal_description",
+  "customfield_12301": "negative_votes",
+  "customfield_12302": "osg_vote_weight",
+  "customfield_12303": "positive_votes",
+  "customfield_12304": "required_votes",
+  "customfield_12305": "super_vote_weight",
+  "customfield_12306": "total_votes_cast",
+  "customfield_12308": "osg_voters",
+  "customfield_12309": "super_voters",
+  "customfield_12311": "vote_casters",
+  "customfield_12600": "osg_voter_requirement_met",
+  "customfield_12601": "osg_voters_cda",
+  "customfield_12602": "osg_voters_external",
+  "customfield_12603": "osg_voters_realm_specific",
+  "customfield_12604": "osg_voters_v2",
+  "customfield_12605": "osg_voters_v3",
+  "customfield_12606": "proposal_rationale",
+  "customfield_13100": "published_example",
+  "customfield_13101": "osg_voters_unified",
+  "customfield_13102": "osg_voter_international_requirement_met",
+  "customfield_13103": "osg_voters_international",
+  "customfield_13104": "osg_voters_vocabulary",
+  "customfield_13105": "expiry",
+  "customfield_13106": "osg_voters_fhir",
+  "customfield_13107": "osg_voter_vocabulary_requirement_met",
+  "customfield_13108": "osg_voter_family_requirement_met",
+  "customfield_13200": "positive_voters",
+  "customfield_13201": "negative_voters",
+  "customfield_13305": "change_objects",
+  "customfield_13800": "osg_voter_cda_requirement_met",
+  "customfield_13801": "osg_voter_fhir_requirement_met",
+  "customfield_13802": "osg_voter_v2_requirement_met",
+  "customfield_13803": "osg_voter_v3_requirement_met",
+  "customfield_13804": "osg_voter_external_requirement_met",
+  "customfield_13805": "osg_voter_realm_specific_requirement_met",
+  "customfield_13806": "osg_voter_unified_requirement_met",
+  "customfield_13901": "vote_tally_status",
+  "customfield_14200": "pro_forma_information",
+  "customfield_14800": "osg_voters_terminology",
+  "customfield_14801": "osg_voter_terminology_requirement_met",
+  "customfield_15100": "osg_voters_v3_cda",
+  "customfield_15101": "osg_voter_v3_cda_requirement_met",
+  "customfield_15400": "external_metadata_record_addition_or_update",
 };
 
 // Fields to skip (system/UI/junk)
@@ -134,7 +185,7 @@ const SKIP_FIELDS = new Set([
   "lastViewed",
   "archiveddate",
   "archivedby",
-  "project",  // Always FHIR
+  "project",  // Covered by the Jira issue key/project scope
 ]);
 
 function parseCookies(cookieStr: string): string {
@@ -152,6 +203,30 @@ function parseCookies(cookieStr: string): string {
   }
 
   return input.replace(/\\\r?\n/g, " ").trim();
+}
+
+function parseProjects(value: string | undefined): string[] {
+  const projects = (value || DEFAULT_PROJECTS.join(","))
+    .split(",")
+    .map(project => project.trim().toUpperCase())
+    .filter(Boolean);
+
+  if (projects.length === 0) {
+    throw new Error("--project must include at least one Jira project key.");
+  }
+
+  for (const project of projects) {
+    if (!/^[A-Z][A-Z0-9]*$/.test(project)) {
+      throw new Error(`Invalid Jira project key for --project: ${JSON.stringify(project)}`);
+    }
+  }
+
+  return [...new Set(projects)];
+}
+
+function buildProjectJqlClause(projects: string[]): string {
+  if (projects.length === 1) return `project=${projects[0]}`;
+  return `project in (${projects.join(", ")})`;
 }
 
 async function fetchBatch(
@@ -376,6 +451,7 @@ function extractValue(val: any): any {
   
   // Objects with common Jira patterns
   if (typeof val === "object") {
+    if (Object.keys(val).length === 0) return null;
     // Issue reference (for related_issues, duplicate_of)
     if (val.key && val.fields) {
       return issueRefFromJiraIssue(val);
@@ -396,12 +472,29 @@ function extractValue(val: any): any {
   return val;
 }
 
+function searchableText(value: any): string {
+  if (value === null || value === undefined) return "";
+  if (typeof value === "string") return value;
+  if (typeof value === "number" || typeof value === "boolean") return String(value);
+  if (Array.isArray(value)) return value.map(searchableText).filter(Boolean).join("\n");
+  if (typeof value === "object") return Object.values(value).map(searchableText).filter(Boolean).join("\n");
+  return "";
+}
+
+function hasExtractedValue(value: any): boolean {
+  if (value === null || value === undefined || value === "") return false;
+  if (Array.isArray(value)) return value.length > 0;
+  if (typeof value === "object") return Object.keys(value).length > 0;
+  return true;
+}
+
 /** Transform raw Jira issue to clean JSON document */
 function transformIssue(raw: JiraIssue): Record<string, any> {
   const f = raw.fields;
   const doc: Record<string, any> = {
     key: raw.key,
     url: `https://jira.hl7.org/browse/${raw.key}`,
+    project: f.project?.key || raw.key.split("-")[0],
   };
   
   // Standard fields with explicit mapping
@@ -459,9 +552,21 @@ function transformIssue(raw: JiraIssue): Record<string, any> {
   // Custom fields - map to semantic names
   for (const [jiraField, semanticName] of Object.entries(FIELD_MAP)) {
     const val = extractValue(f[jiraField]);
-    if (val !== null && val !== undefined) {
+    if (hasExtractedValue(val)) {
       doc[semanticName] = val;
     }
+  }
+
+  const unmappedCustomFields: Record<string, any> = {};
+  for (const [fieldId, rawValue] of Object.entries(f)) {
+    if (!fieldId.startsWith("customfield_") || FIELD_MAP[fieldId] || SKIP_FIELDS.has(fieldId)) continue;
+    const val = extractValue(rawValue);
+    if (hasExtractedValue(val)) {
+      unmappedCustomFields[fieldId] = val;
+    }
+  }
+  if (Object.keys(unmappedCustomFields).length > 0) {
+    doc.unmapped_custom_fields = unmappedCustomFields;
   }
 
   const links: NormalizedIssueLink[] = [];
@@ -510,6 +615,7 @@ function createIssuesFtsTable(db: Database) {
       resolution_description,
       labels,
       comments_text,
+      custom_fields_text,
       content='',
       contentless_delete=1
     )
@@ -597,7 +703,7 @@ function nowIso(): string {
 
 function printHelp(): void {
   console.log(`
-FHIR Jira Issue Downloader
+HL7 Jira Issue Downloader
 
 Usage:
   bun run jira/download.ts --cookie-file <path>
@@ -609,6 +715,8 @@ Options:
   --cookie-file <path>   File containing raw cookies, a Cookie: header, or browser copy-as-cURL output.
                          Defaults to first existing file: ${DEFAULT_COOKIE_FILES.join(", ")}
   --output <file>        Output database path (default: jira/data.db)
+  --project <keys>       Comma-separated Jira project keys for the regular download scope
+                         (default: ${DEFAULT_PROJECTS.join(",")}; ignored when --jql is supplied)
   --resume               Resume an interrupted full download ordered by key
   --incremental          Fetch issues updated since the last successful run
   --since-last           Alias for --incremental
@@ -651,13 +759,18 @@ function upsertIssueFts(db: Database, rowid: number, doc: Record<string, any>) {
   const artifactsText = Array.isArray(doc.related_artifacts) ? doc.related_artifacts.join(" ") : (doc.related_artifacts || "");
   const specText = Array.isArray(doc.specification) ? doc.specification.join(" ") : (doc.specification || "");
   const wgText = Array.isArray(doc.work_group) ? doc.work_group.join(" ") : (doc.work_group || "");
+  const customFieldsText = [
+    ...Object.values(FIELD_MAP).map(fieldName => searchableText(doc[fieldName])),
+    searchableText(doc.unmapped_custom_fields),
+  ].filter(Boolean).join("\n");
   
   // Delete old FTS entry if exists, then insert new at the same rowid as issues.
   db.prepare(`DELETE FROM issues_fts WHERE rowid = ?`).run(rowid);
   db.prepare(`
     INSERT INTO issues_fts (rowid, key, summary, description, specification, work_group,
-                            related_artifacts, resolution_description, labels, comments_text)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            related_artifacts, resolution_description, labels, comments_text,
+                            custom_fields_text)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(
     rowid,
     doc.key,
@@ -668,7 +781,8 @@ function upsertIssueFts(db: Database, rowid: number, doc: Record<string, any>) {
     artifactsText,
     doc.resolution_description || "",
     labelsText,
-    commentsText
+    commentsText,
+    customFieldsText
   );
 }
 
@@ -787,6 +901,8 @@ function rebuildDerivedLinks(db: Database) {
 }
 
 function ensureIssueFtsSynced(db: Database) {
+  const ftsColumns = db.query("PRAGMA table_info(issues_fts)").all() as any[];
+  const hasCustomFieldsText = ftsColumns.some(column => column.name === "custom_fields_text");
   const issueCount = db.query("SELECT COUNT(*) as cnt FROM issues").get() as any;
   const ftsCount = db.query("SELECT COUNT(*) as cnt FROM issues_fts").get() as any;
   const orphanCount = db.query(`
@@ -796,7 +912,7 @@ function ensureIssueFtsSynced(db: Database) {
     WHERE i.rowid IS NULL
   `).get() as any;
 
-  if (issueCount.cnt !== ftsCount.cnt || orphanCount.cnt !== 0) {
+  if (!hasCustomFieldsText || issueCount.cnt !== ftsCount.cnt || orphanCount.cnt !== 0) {
     rebuildIssueFts(db);
   }
 }
@@ -826,6 +942,7 @@ async function main() {
       "batch-size": { type: "string", default: "500" },
       concurrency: { type: "string", default: "4" },
       "jql-time-zone": { type: "string" },
+      project: { type: "string" },
       jql: { type: "string" },
       help: { type: "boolean", default: false },
     },
@@ -893,7 +1010,9 @@ async function main() {
     process.exit(1);
   }
 
-  let jql = (values.jql as string) || "project=FHIR ORDER BY key ASC";
+  const projects = parseProjects(values.project as string | undefined);
+  const projectJqlClause = buildProjectJqlClause(projects);
+  let jql = (values.jql as string) || `${projectJqlClause} ORDER BY key ASC`;
   const incrementalRunStartedAt = nowIso();
 
   if (sinceLast) {
@@ -914,8 +1033,8 @@ async function main() {
     const jqlTimeZone = (values["jql-time-zone"] as string) || await fetchJiraUserTimeZone(cookies);
     const since = formatJqlDate(sinceDate, jqlTimeZone);
     const until = formatJqlDate(incrementalRunStartedAt, jqlTimeZone);
-    jql = `project=FHIR AND updated >= "${since}" AND updated < "${until}" ORDER BY updated ASC, key ASC`;
-    console.log(`Incremental mode: updated >= "${since}" and < "${until}" (${jqlTimeZone}, includes ${overlapHours}h overlap)`);
+    jql = `${projectJqlClause} AND updated >= "${since}" AND updated < "${until}" ORDER BY updated ASC, key ASC`;
+    console.log(`Incremental mode: ${projectJqlClause}, updated >= "${since}" and < "${until}" (${jqlTimeZone}, includes ${overlapHours}h overlap)`);
   }
 
   console.log("Testing connection...");
@@ -938,6 +1057,8 @@ async function main() {
     console.log(`Creating fresh database: ${dbPath}`);
     db = createDatabase(dbPath);
   }
+
+  ensureIssueFtsSynced(db);
 
   console.log(`Downloading issues with batch size ${batchSize}, concurrency ${concurrency}...`);
 

@@ -29,7 +29,7 @@ bun run spec:sync catalog
 
 | Source | Content |
 |--------|--------|
-| **Jira** | 50k+ HL7 FHIR specification issues from jira.hl7.org |
+| **Jira** | 50k+ indexed HL7 Jira issues from jira.hl7.org. Default scope includes FHIR specification issues (`FHIR-*`), historical HL7 Terminology Authority issues (`HTA-*`), and current UTG change proposals (`UP-*`). |
 | **Zulip** | Public-channel messages from chat.fhir.org community discussions |
 | **Confluence** | HL7 WG pages, minutes, agendas, and publication requests from confluence.hl7.org |
 | **Spec** | FHIR core and IG package/source locator based on package-list, package feeds, QAS, and git |
@@ -100,6 +100,7 @@ bun run confluence:search fts "your query"
 
 # Get full context
 bun run jira:search snapshot FHIR-XXXXX
+bun run jira:search snapshot UP-806
 bun run zulip:search snapshot stream "topic name"
 bun run confluence:search snapshot PAGE_ID
 bun run confluence:search refs jira FHIR-XXXXX
@@ -151,6 +152,8 @@ Use this workflow for questions like "when was this language added?", "why did t
 
 4. **Search Jira for intent and formal disposition.**
    - Search by artifact, element path, resource name, exact phrase, and suspected issue keys.
+   - For terminology/THO/UTG questions, search both `FHIR-*` issues and current `UP-*` UTG change proposals; older terminology authority work may appear as `HTA-*`.
+   - `UP-*` snapshots include UTG proposal fields such as proposal type/description, sponsor approval date, published examples, changed source-of-truth objects, and OSG voting fields. These fields are full-text indexed, so searches like `bun run jira:search fts "\"Reading Modes\""` can find proposal text even when the Jira description is empty.
    - Snapshot issues, especially ones with resolutions, vote dates, related URLs, applied versions, comments, PR links, or commit links.
    - If you know the key, use `snapshot` directly. In FTS queries, quote hyphenated issue keys and exact element paths because FTS5 can parse hyphens as operators.
 

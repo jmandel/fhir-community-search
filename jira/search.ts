@@ -1,7 +1,7 @@
 /**
- * FHIR Jira Issue Search CLI
+ * HL7 Jira Issue Search CLI
  * 
- * Search interface for exploring FHIR specification issues.
+ * Search interface for exploring indexed HL7 Jira issues.
  * 
  * Usage:
  *   bun run jira/search.ts <command> [options]
@@ -67,6 +67,7 @@ function formatResults(rows: any[]): void {
 
 interface SearchFilters {
   query?: string;
+  project?: string;
   ballot?: string;
   status?: string;
   version?: string;
@@ -86,6 +87,11 @@ function search(filters: SearchFilters, limit: number, json: boolean): void {
   if (filters.query) {
     useFts = true;
     params.$query = filters.query;
+  }
+
+  if (filters.project) {
+    conditions.push(`i.key LIKE $project`);
+    params.$project = `${filters.project.toUpperCase()}-%`;
   }
   
   // Ballot filter
@@ -155,6 +161,7 @@ function search(filters: SearchFilters, limit: number, json: boolean): void {
     // Build description of search
     const parts: string[] = [];
     if (filters.query) parts.push(`text: "${filters.query}"`);
+    if (filters.project) parts.push(`project: ${filters.project}`);
     if (filters.ballot) parts.push(`ballot: ${filters.ballot}`);
     if (filters.status) parts.push(`status: ${filters.status}`);
     if (filters.version) parts.push(`version: ${filters.version}`);
@@ -190,6 +197,35 @@ function searchBreaking(version: string | undefined, limit: number, json: boolea
 
 function searchStatus(status: string, filters: Partial<SearchFilters>, limit: number, json: boolean): void {
   search({ ...filters, status }, limit, json);
+}
+
+function formatFieldValue(value: any): string {
+  if (value === null || value === undefined) return "";
+  if (typeof value === "string") return value;
+  if (typeof value === "number" || typeof value === "boolean") return String(value);
+  if (Array.isArray(value)) return value.map(formatFieldValue).filter(Boolean).join(", ");
+  if (typeof value === "object") {
+    if (value.name) return value.username ? `${value.name} (${value.username})` : value.name;
+    return Object.entries(value)
+      .map(([key, nested]) => `${key}: ${formatFieldValue(nested)}`)
+      .join(", ");
+  }
+  return String(value);
+}
+
+function addFieldTable(lines: string[], title: string, issue: any, fields: Array<[string, string]>): void {
+  const rows = fields
+    .map(([key, label]) => [label, formatFieldValue(issue[key])] as const)
+    .filter(([, value]) => value);
+
+  if (rows.length === 0) return;
+
+  lines.push(`\n## ${title}\n`);
+  lines.push(`| Field | Value |`);
+  lines.push(`|-------|-------|`);
+  for (const [label, value] of rows) {
+    lines.push(`| **${label}** | ${value.replace(/\r?\n/g, "<br>")} |`);
+  }
 }
 
 /** Render issue as markdown */
@@ -267,6 +303,67 @@ function renderMarkdown(issue: any): string {
   // Comment count
   const commentCount = issue.comments?.length || 0;
   lines.push(`| **Comment Count** | ${commentCount} |`);
+
+  addFieldTable(lines, "Proposal Fields", issue, [
+    ["proposal_type", "Proposal Type"],
+    ["proposal_description", "Proposal Description"],
+    ["proposal_rationale", "Proposal Rationale"],
+    ["sponsor", "Sponsor"],
+    ["sponsor_approval_date", "Sponsor Approval Date"],
+    ["urgency", "Urgency"],
+    ["pending_reason", "Pending Reason"],
+    ["external_metadata_record_addition_or_update", "External Metadata Record Addition or Update"],
+    ["published_example", "Published Example"],
+    ["pro_forma_information", "Pro Forma Information"],
+    ["change_objects", "Change Objects"],
+    ["expiry", "Expiry"],
+  ]);
+
+  addFieldTable(lines, "Voting Fields", issue, [
+    ["required_votes", "Required Votes"],
+    ["positive_votes", "Positive Votes"],
+    ["negative_votes", "Negative Votes"],
+    ["total_votes_cast", "Total Votes Cast"],
+    ["vote_tally_status", "Vote Tally Status"],
+    ["positive_voters", "Positive Voters"],
+    ["negative_voters", "Negative Voters"],
+    ["vote_casters", "Vote Casters"],
+    ["osg_voters", "OSG Voters"],
+    ["super_voters", "Super Voters"],
+    ["osg_voters_cda", "OSG Voters CDA"],
+    ["osg_voters_external", "OSG Voters External"],
+    ["osg_voters_fhir", "OSG Voters FHIR"],
+    ["osg_voters_international", "OSG Voters International"],
+    ["osg_voters_realm_specific", "OSG Voters Realm Specific"],
+    ["osg_voters_terminology", "OSG Voters Terminology"],
+    ["osg_voters_unified", "OSG Voters Unified"],
+    ["osg_voters_v2", "OSG Voters V2"],
+    ["osg_voters_v3", "OSG Voters V3"],
+    ["osg_voters_v3_cda", "OSG Voters V3-CDA"],
+    ["osg_voters_vocabulary", "OSG Voters Vocabulary"],
+    ["osg_voter_requirement_met", "OSG Voter Requirement Met"],
+    ["osg_voter_cda_requirement_met", "OSG Voter CDA Requirement Met"],
+    ["osg_voter_external_requirement_met", "OSG Voter External Requirement Met"],
+    ["osg_voter_fhir_requirement_met", "OSG Voter FHIR Requirement Met"],
+    ["osg_voter_international_requirement_met", "OSG Voter International Requirement Met"],
+    ["osg_voter_v2_requirement_met", "OSG Voter V2 Requirement Met"],
+    ["osg_voter_v3_requirement_met", "OSG Voter V3 Requirement Met"],
+    ["osg_voter_v3_cda_requirement_met", "OSG Voter V3-CDA Requirement Met"],
+    ["osg_voter_terminology_requirement_met", "OSG Voter Terminology Requirement Met"],
+    ["osg_voter_unified_requirement_met", "OSG Voter Unified Requirement Met"],
+    ["osg_voter_vocabulary_requirement_met", "OSG Voter Vocabulary Requirement Met"],
+    ["osg_voter_realm_specific_requirement_met", "OSG Voter Realm Specific Requirement Met"],
+    ["osg_voter_family_requirement_met", "OSG Voter Family Requirement Met"],
+  ]);
+
+  if (issue.unmapped_custom_fields && Object.keys(issue.unmapped_custom_fields).length > 0) {
+    lines.push(`\n## Unmapped Custom Fields\n`);
+    lines.push(`| Field | Value |`);
+    lines.push(`|-------|-------|`);
+    for (const [key, value] of Object.entries(issue.unmapped_custom_fields)) {
+      lines.push(`| **${key}** | ${formatFieldValue(value).replace(/\r?\n/g, "<br>")} |`);
+    }
+  }
   
   // Unified issue links
   if (issue.links?.length > 0) {
@@ -461,7 +558,7 @@ function execSql(query: string, json: boolean): void {
 
 function printHelp(): void {
   console.log(`
-FHIR Jira Search CLI
+HL7 Jira Search CLI
 
 Usage: bun run jira/search.ts <command> [args] [options]
 
@@ -480,6 +577,7 @@ Commands:
 
 Filter Options (can combine with any command):
   --ballot <key>      Filter by ballot (e.g., --ballot 89190)
+  --project <key>     Filter by Jira project key (e.g., FHIR, HTA, UP)
   --status <status>   Filter by status (e.g., --status Triaged)
   --version <ver>     Filter by version (e.g., --version R6)
   --resource <name>   Filter by resource (e.g., --resource Patient)
@@ -503,6 +601,9 @@ Combined Filter Examples:
   
   # FTS within a specific work group
   bun run jira/search.ts fts "security" --workgroup fhir-i
+
+  # UTG change proposals only
+  bun run jira/search.ts fts "Reading Modes" --project UP
 
 Recommended Workflow:
   1. Search:   bun run jira:search fts "your topic"
@@ -531,6 +632,7 @@ async function main() {
     options: {
       limit: { type: "string", default: "20" },
       json: { type: "boolean", default: false },
+      project: { type: "string" },
       ballot: { type: "string" },
       status: { type: "string" },
       version: { type: "string" },
@@ -548,6 +650,7 @@ async function main() {
   
   // Build filters from options
   const filters: Partial<SearchFilters> = {};
+  if (values.project) filters.project = values.project as string;
   if (values.ballot) filters.ballot = values.ballot as string;
   if (values.status) filters.status = values.status as string;
   if (values.version) filters.version = values.version as string;

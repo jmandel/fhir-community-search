@@ -6,7 +6,7 @@ Local full-text search tools for FHIR community knowledge sources.
 
 | Source | Location | Content |
 |--------|----------|--------|
-| **Jira** | `jira/` | HL7 FHIR specification issues (jira.hl7.org) - 50k+ issues |
+| **Jira** | `jira/` | Selected HL7 Jira projects (FHIR, HTA, and UP by default) from jira.hl7.org - 50k+ issues |
 | **Zulip** | `zulip/` | FHIR community chat (chat.fhir.org) public-channel messages |
 | **Confluence** | `confluence/` | HL7 WG pages/minutes/publication requests (confluence.hl7.org) |
 | **Spec** | `spec/` | FHIR core and IG package/source locator |
@@ -154,7 +154,7 @@ working while the bytes are replaced.
 ### Updating Data
 
 ```bash
-# Initial Jira download (requires session cookies)
+# Initial Jira download for the default project scope, FHIR, HTA, and UP (requires session cookies)
 bun run jira:download --cookie "JSESSIONID=xxx; seraph.rememberme.cookie=xxx"
 
 # Incremental Jira update from the previous successful run
@@ -174,8 +174,9 @@ bun run confluence:sync
 ```
 
 Jira incremental updates poll HL7 Jira Server's `/rest/api/2/search` with a
-bounded `updated >= ... AND updated < ...` JQL window, formatted in the
-authenticated user's Jira time zone, and a small overlap.
+bounded `updated >= ... AND updated < ...` JQL window across the shared
+regular project scope, formatted in the authenticated user's Jira time zone,
+and a small overlap.
 Zulip incremental updates walk public-channel messages from the stored global
 message ID cursor and maintain FTS incrementally with SQLite triggers. The
 Zulip loader omits high-volume bot notification/crawler streams by default; use

@@ -1,6 +1,6 @@
-# FHIR Jira Issue Search
+# HL7 Jira Issue Search
 
-A high-performance local search system for HL7 FHIR specification issues from jira.hl7.org.
+A high-performance local search system for selected HL7 Jira projects from jira.hl7.org. The default download scope is `FHIR,HTA,UP`.
 
 ## For LLM Agents: How to Use This Tool
 
@@ -22,11 +22,16 @@ This outputs a complete markdown document with ALL fields, the full description,
 ## Quick Start
 
 ```bash
-# 1. Download all issues (requires authenticated session cookie)
+# 1. Download all default-scope issues (FHIR, HTA, and UP; requires authenticated session cookie)
 bun run jira:download --cookie "JSESSIONID=xxx; seraph.rememberme.cookie=xxx"
 
 # Later: incrementally update existing database
 bun run jira:download --cookie-file jira-cookie.txt --incremental
+
+# Override the regular project scope, or use explicit JQL for a one-off backfill
+bun run jira:download --cookie-file jira-cookie.txt --project FHIR
+bun run jira:download --cookie-file jira-cookie.txt --jql "project = UP ORDER BY key ASC"
+bun run jira:download --cookie-file jira-cookie.txt --jql "project = HTA ORDER BY key ASC"
 
 # 2. Search issues
 bun run jira:search fts "Patient identifier"
@@ -64,6 +69,28 @@ bun run jira:search ballot 89190 --impact Non-compatible
 | `stats` | Database statistics |
 | `sql <query>` | Execute raw SQL |
 
+## Project Coverage
+
+The regular downloader scope includes:
+
+- `FHIR-*`: FHIR core and IG specification issues.
+- `HTA-*`: historical HL7 Terminology Authority issues.
+- `UP-*`: current UTG change proposals.
+
+Use `snapshot` directly when you know a key:
+
+```bash
+bun run jira:search snapshot FHIR-43499
+bun run jira:search snapshot HTA-123
+bun run jira:search snapshot UP-806
+```
+
+`UP-*` issues often keep the important content in custom proposal fields rather
+than Jira's standard description field. The importer preserves and full-text
+indexes proposal type/description/rationale, sponsor approval date, published
+examples, source-of-truth change objects, pro-forma information, and OSG voting
+fields.
+
 ## Filter Options
 
 Filters can be combined with any search command:
@@ -71,6 +98,7 @@ Filters can be combined with any search command:
 | Option | Description |
 |--------|-------------|
 | `--ballot <key>` | Filter by ballot (e.g., `--ballot 89190`) |
+| `--project <key>` | Filter by Jira project key (`FHIR`, `HTA`, or `UP`) |
 | `--status <status>` | Filter by status (e.g., `--status Triaged`) |
 | `--version <ver>` | Filter by version (e.g., `--version R6`) |
 | `--resource <name>` | Filter by resource (e.g., `--resource Patient`) |
@@ -93,6 +121,9 @@ bun run jira:search resource Patient --version R6 --status Triaged
 
 # Security issues in fhir-i work group
 bun run jira:search fts "security OAuth" --workgroup fhir-i
+
+# UTG change proposals only
+bun run jira:search fts "Reading Modes" --project UP
 
 # All applied ballot issues
 bun run jira:search ballot 89190 --status Applied
@@ -125,11 +156,16 @@ The loader stores its cursor in `loader_state`. Each successful incremental run
 uses HL7 Jira Server's `/rest/api/2/search` endpoint with JQL like:
 
 ```sql
-project=FHIR
+project in (FHIR, HTA, UP)
 AND updated >= "<last successful run minus overlap>"
 AND updated < "<this run started>"
 ORDER BY updated ASC, key ASC
 ```
+
+The same shared cursor is used for the regular project scope, so future
+incremental updates pick up changes from FHIR, HTA, and UP. Use `--project` to
+change that scope for both full and incremental runs. Use `--jql` only for
+explicit backfills or ad hoc imports.
 
 Jira interprets date-time literals in the authenticated user's Jira time zone,
 so the loader reads `/rest/api/2/myself` and formats incremental bounds in that
@@ -331,7 +367,7 @@ ORDER BY json_extract(data, '$.updated_at') DESC;
 Use `links` for relationship traversal. It unifies:
 
 - `duplicate_of` - this issue duplicates another issue
-- `related_issues` - manually related FHIR Jira issues
+- `related_issues` - manually related Jira issues
 - standard Jira `issuelinks` if the REST API exposes them
 - derived backlinks, such as `is duplicated by`, computed after import
 
