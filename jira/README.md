@@ -22,18 +22,7 @@ This outputs a complete markdown document with ALL fields, the full description,
 ## Quick Start
 
 ```bash
-# 1. Download all default-scope issues (FHIR, HTA, and UP; requires authenticated session cookie)
-bun run jira:download --cookie "JSESSIONID=xxx; seraph.rememberme.cookie=xxx"
-
-# Later: incrementally update existing database
-bun run jira:download --cookie-file jira-cookie.txt --incremental
-
-# Override the regular project scope, or use explicit JQL for a one-off backfill
-bun run jira:download --cookie-file jira-cookie.txt --project FHIR
-bun run jira:download --cookie-file jira-cookie.txt --jql "project = UP ORDER BY key ASC"
-bun run jira:download --cookie-file jira-cookie.txt --jql "project = HTA ORDER BY key ASC"
-
-# 2. Search issues
+curl -fL https://github.com/jmandel/fhir-community-search/releases/download/jira-latest/jira-data.db.gz | gzip -dc > jira/data.db
 bun run jira:search fts "Patient identifier"
 bun run jira:search snapshot FHIR-43499
 bun run jira:search stats
@@ -71,7 +60,7 @@ bun run jira:search ballot 89190 --impact Non-compatible
 
 ## Project Coverage
 
-The regular downloader scope includes:
+The public release scope includes:
 
 - `FHIR-*`: FHIR core and IG specification issues.
 - `HTA-*`: historical HL7 Terminology Authority issues.
@@ -129,50 +118,9 @@ bun run jira:search fts "Reading Modes" --project UP
 bun run jira:search ballot 89190 --status Applied
 ```
 
-## Getting Session Cookies
+## Refresh the private collection
 
-1. Log in to https://jira.hl7.org in your browser
-2. Open DevTools (F12) → Network tab
-3. Refresh the page
-4. Find any request to jira.hl7.org, copy the `Cookie` header value
-5. Save to `jira-cookie.txt` or pass via `--cookie` flag
-
-Required cookies: `JSESSIONID`, `seraph.rememberme.cookie`
-
-The downloader accepts either a raw Cookie header, a `Cookie:` header line, or
-browser "copy as cURL" output. If `--cookie` and `--cookie-file` are omitted,
-it uses the first existing default cookie file: `jira-cookie.txt`, then the
-older generic `cookies.txt`. Keep local cookie files out of git.
-
-## Incremental Updates
-
-Use `--incremental` after an initial database has been created:
-
-```bash
-bun run jira:download --cookie-file jira-cookie.txt --incremental
-```
-
-The loader stores its cursor in `loader_state`. Each successful incremental run
-uses HL7 Jira Server's `/rest/api/2/search` endpoint with JQL like:
-
-```sql
-project in (FHIR, HTA, UP)
-AND updated >= "<last successful run minus overlap>"
-AND updated < "<this run started>"
-ORDER BY updated ASC, key ASC
-```
-
-The same shared cursor is used for the regular project scope, so future
-incremental updates pick up changes from FHIR, HTA, and UP. Use `--project` to
-change that scope for both full and incremental runs. Use `--jql` only for
-explicit backfills or ad hoc imports.
-
-Jira interprets date-time literals in the authenticated user's Jira time zone,
-so the loader reads `/rest/api/2/myself` and formats incremental bounds in that
-time zone. Use `--jql-time-zone <tz>` only to override that detection.
-
-Updated issues are upserted by key, and the affected FTS rows are refreshed by
-SQLite rowid. The default overlap is 2 hours; adjust with `--overlap-hours`.
+See the [collection guide](../exports/README.md). The history collector replaces the old standalone Jira downloader and merge command. It refreshes complete projects in `exports/community.db`. Use `bun run jira:download --cookie-from-cdp http://localhost:9222 --projects FHIR,HTA,UP` with an authorized browser session. The CLI search path defaults to the downloaded public snapshot.
 
 ## Database Schema
 

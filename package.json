@@ -2,11 +2,13 @@
   "name": "fhir-community-search",
   "type": "module",
   "scripts": {
-    "jira:download": "bun run jira/download.ts",
+    "archive": "node archive/collect.cjs",
+    "jira:download": "bun jira/export-history.ts",
     "jira:search": "bun run jira/search.ts",
     "confluence:download": "bun run confluence/download.ts",
     "confluence:sync": "bun run confluence/download.ts",
     "confluence:search": "bun run confluence/search.ts",
+    "confluence:export-port": "bun run confluence/export-port.ts",
     "zulip:download": "bun run zulip/download.ts",
     "zulip:search": "bun run zulip/search.ts",
     "spec:sync": "bun run spec/sync.ts",
@@ -15,6 +17,11 @@
     "spec:list": "bun run spec/locate.ts list",
     "spec:gc": "bun run spec/locate.ts gc",
     "spec:grep": "bun run spec/locate.ts grep",
-    "db:release": "bash scripts/publish-db-releases.sh"
+    "db:release": "bash scripts/publish-db-releases.sh",
+    "db:init": "bun lib/collection.ts",
+    "test": "bun test"
+  },
+  "dependencies": {
+    "playwright-core": "^1.56.0"
   }
 }

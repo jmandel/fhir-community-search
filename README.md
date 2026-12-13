@@ -8,8 +8,10 @@ Local full-text search tools for FHIR community knowledge sources.
 |--------|----------|--------|
 | **Jira** | `jira/` | Selected HL7 Jira projects (FHIR, HTA, and UP by default) from jira.hl7.org - 50k+ issues |
 | **Zulip** | `zulip/` | FHIR community chat (chat.fhir.org) public-channel messages |
-| **Confluence** | `confluence/` | HL7 WG pages/minutes/publication requests (confluence.hl7.org) |
+| **Confluence** | `confluence/` | Pages and references from the 28 spaces in the public release policy |
 | **Spec** | `spec/` | FHIR core and IG package/source locator |
+
+The public search tools read three downloadable snapshots. The [private collection](exports/README.md) uses one SQLite database for all workers. Public releases are filtered projections of that database.
 
 Each source has its own README with:
 - Full database schema
@@ -116,73 +118,19 @@ bun run confluence:search snapshot PAGE_ID
 - [jira/README.md](jira/README.md) - Complete Jira search documentation
 - [zulip/README.md](zulip/README.md) - Complete Zulip search documentation
 - [confluence/README.md](confluence/README.md) - Complete Confluence search documentation
+- [Archive collector](archive/README.md) for historical revisions, files and Jira filter dependencies.
+- [exports/README.md](exports/README.md) - Local Confluence and Jira exports: contents, refresh, publication
 - [confluence/PLAN.md](confluence/PLAN.md) - Confluence scraper design and scope
 - [spec/README.md](spec/README.md) - FHIR core and IG source/package locator
 
 ---
 
-## Developer Notes
+## Build and verify
 
-### Creating a New Release
+Follow the [collection guide](exports/README.md) to initialize, sync and query the database. The [release policy](scripts/release-policy.json) defines the public scope.
 
-Releases bundle the pre-indexed SQLite databases for easy distribution. We publish
-only moving `jira-latest`, `zulip-latest`, and `confluence-latest` releases
-(tags are data-only, not tied to git); the titles include the actual data date.
+- Confluence publishes current pages, space summaries and references from approved spaces. The selection excludes restricted pages and their descendants.
+- Jira publishes searchable FHIR, HTA and UP issues. The public fields exclude changelogs and visibility-restricted comments.
+- Zulip publishes messages from web-public streams subject to the standard stream exclusions.
 
-```bash
-# Vacuum, gzip, verify FTS counts, and clobber-upload all assets.
-bun run db:release
-
-# Or publish only one stream.
-bun run db:release jira
-bun run db:release zulip
-bun run db:release confluence
-
-# Prepare local gzip files and print release metadata without uploading.
-bun run db:release --no-upload
-bun run db:release --dry-run
-```
-
-The release script runs `PRAGMA wal_checkpoint(TRUNCATE)`, `VACUUM`, and
-`PRAGMA optimize` before compression. For Confluence, it also strips
-`pages.raw_json` before vacuuming because the mapped fields, storage body,
-normalized text, references, and FTS rows are the useful release payload. Keep
-this ordering: strip release-only duplicate payloads first, vacuum second, gzip
-third, then upload with `--clobber` so the moving release asset URL keeps
-working while the bytes are replaced.
-
-### Updating Data
-
-```bash
-# Initial Jira download for the default project scope, FHIR, HTA, and UP (requires session cookies)
-bun run jira:download --cookie "JSESSIONID=xxx; seraph.rememberme.cookie=xxx"
-
-# Incremental Jira update from the previous successful run
-bun run jira:download --cookie-file jira-cookie.txt --incremental
-
-# Initial Zulip download (requires API key)
-bun run zulip:download --email you@example.com --api-key YOUR_KEY
-
-# Incremental Zulip update from the previous message cursor
-bun run zulip:download --cred-file ~/.zuliprc --incremental
-
-# Initial Confluence WG-space crawl (requires active Confluence cookies)
-bun run confluence:sync -- --preset wg --full
-
-# Incremental Confluence update from per-space watermarks
-bun run confluence:sync
-```
-
-Jira incremental updates poll HL7 Jira Server's `/rest/api/2/search` with a
-bounded `updated >= ... AND updated < ...` JQL window across the shared
-regular project scope, formatted in the authenticated user's Jira time zone,
-and a small overlap.
-Zulip incremental updates walk public-channel messages from the stored global
-message ID cursor and maintain FTS incrementally with SQLite triggers. The
-Zulip loader omits high-volume bot notification/crawler streams by default; use
-`--include-noisy-streams` only when rebuilding a full archival database.
-Confluence incremental updates query pages in a half-open `lastmodified`
-window, from each space watermark minus overlap up to the current run start,
-then refetch bodies only for new or version-changed pages.
-
-After updating, create a new release with fresh database snapshots.
+Run `bun test` and `bun run db:release --no-upload` to build local previews. Review the resulting files before publishing. Running `bun run db:release jira`, `bun run db:release zulip` or `bun run db:release confluence` replaces the corresponding moving GitHub release. Running without a source selects all three.

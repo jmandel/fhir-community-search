@@ -119,7 +119,7 @@ function refs(db: Database, type: string, value: string, options: { limit: numbe
   console.log(`\n--- ${rows.length} page(s) ---`);
 }
 
-function renderSnapshot(row: any, refRows: any[]): string {
+function renderSnapshot(row: any, refRows: any[], comments: any[] = [], attachments: any[] = []): string {
   const labels = parseJsonList(row.labels_json);
   const lines: string[] = [];
   lines.push(`# ${row.title}`);
@@ -147,6 +147,26 @@ function renderSnapshot(row: any, refRows: any[]): string {
   lines.push("## Text");
   lines.push("");
   lines.push(row.plain_text || "");
+
+  if (attachments.length) {
+    lines.push("");
+    lines.push("## Attachments");
+    lines.push("");
+    for (const a of attachments) {
+      const size = a.file_size ? ` ${Math.round(a.file_size / 1024)} kB` : "";
+      lines.push(`- ${a.title} (${a.media_type || "unknown"}${size}) https://confluence.hl7.org${(a.download_path || "").replace(/\?.*$/, "")}`);
+    }
+  }
+
+  if (comments.length) {
+    lines.push("");
+    lines.push("## Comments");
+    lines.push("");
+    for (const c of comments) {
+      const reply = c.parent_comment_id ? ` (reply to ${c.parent_comment_id})` : "";
+      lines.push(`- ${c.id} ${c.author_name || "unknown"}, ${c.created_at || ""}${c.location === "inline" ? " [inline]" : ""}${reply}: ${truncate(c.plain_text, 500)}`);
+    }
+  }
   return lines.join("\n");
 }
 
@@ -164,10 +184,18 @@ function snapshot(db: Database, id: string, json: boolean) {
     ORDER BY ref_type, ref_value
   `).all(Number(id)) as any[];
 
+  const hasTable = (name: string) => Boolean(db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name));
+  const comments = hasTable("comments")
+    ? db.query("SELECT id, parent_comment_id, location, author_name, created_at, plain_text FROM comments WHERE page_id = ? ORDER BY created_at").all(Number(id)) as any[]
+    : [];
+  const attachments = hasTable("attachments")
+    ? db.query("SELECT id, title, media_type, file_size, download_path FROM attachments WHERE page_id = ? ORDER BY title").all(Number(id)) as any[]
+    : [];
+
   if (json) {
-    console.log(JSON.stringify({ ...row, refs: refRows }, null, 2));
+    console.log(JSON.stringify({ ...row, refs: refRows, comments, attachments }, null, 2));
   } else {
-    console.log(renderSnapshot(row, refRows));
+    console.log(renderSnapshot(row, refRows, comments, attachments));
   }
 }
 
@@ -193,11 +221,20 @@ function stats(db: Database, json: boolean) {
     WHERE is_deleted = 0
     GROUP BY space_key
     ORDER BY cnt DESC
-    LIMIT 25
   `).all() as any[];
+  const count = (table: string) => db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(table)
+    ? (db.query(`SELECT COUNT(*) AS cnt FROM ${table}`).get() as any).cnt
+    : null;
+  const extra = {
+    comments: count("comments"),
+    attachments: count("attachments"),
+    templates: count("templates"),
+    users: count("users"),
+    excluded_restricted_pages: count("excluded_pages"),
+  };
 
   if (json) {
-    console.log(JSON.stringify({ ...totals, fts_rows: fts.cnt, by_kind: kinds, by_space: spaces }, null, 2));
+    console.log(JSON.stringify({ ...totals, fts_rows: fts.cnt, ...extra, by_kind: kinds, by_space: spaces }, null, 2));
     return;
   }
 
@@ -207,11 +244,14 @@ function stats(db: Database, json: boolean) {
   console.log(`Total page records: ${totals.total_pages}`);
   console.log(`Deleted page records: ${totals.deleted_pages}`);
   console.log(`FTS rows: ${fts.cnt}`);
+  for (const [name, value] of Object.entries(extra)) {
+    if (value !== null) console.log(`${name.replace(/_/g, " ").replace(/^./, c => c.toUpperCase())}: ${value}`);
+  }
 
   console.log("\nBy kind:");
   for (const row of kinds) console.log(`  ${row.page_kind.padEnd(20)} ${String(row.cnt).padStart(8)}`);
 
-  console.log("\nBy space:");
+  console.log(`\nBy space (${spaces.length}):`);
   for (const row of spaces) {
     console.log(`  ${row.space_key.padEnd(10)} ${String(row.cnt).padStart(8)}  latest ${row.latest || "unknown"}`);
   }
@@ -241,7 +281,7 @@ Commands:
   sql <query>             Raw SQL query
 
 Options:
-  --db <path>             SQLite database path. Default: confluence/data.db
+  --db <path>             SQLite database path. Default: confluence/data.db (or $FHIR_CONFLUENCE_DB)
   --limit <n>             Max rows. Default: 20
   --kind <kind|any>       Page kind filter. Default: minutes, agenda, publication-request
   --include-deleted       Include soft-deleted pages

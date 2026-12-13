@@ -2,6 +2,7 @@ node_modules/
 
 # Generated local data/cache artifacts
 *.db
+*.db-journal
 *.db-shm
 *.db-wal
 *.db.zst
@@ -13,3 +14,10 @@ node_modules/
 cookies.txt
 jira-cookie.txt
 confluence-cookie.txt
+
+# Local signed-in exports of HL7 Confluence and Jira (exports/README.md); never committed.
+exports/*
+!exports/README.md
+
+# Private worker state
+.archive/

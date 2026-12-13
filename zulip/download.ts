@@ -24,7 +24,7 @@ const STATE_LAST_MESSAGE_ID = "zulip.last_message_id";
 const STATE_EVENT_QUEUE_ID = "zulip.event_queue_id";
 const STATE_LAST_EVENT_ID = "zulip.last_event_id";
 const STATE_LAST_SUCCESSFUL_RUN = "zulip.last_successful_run_at";
-const DEFAULT_EXCLUDED_STREAM_NAMES = [
+export const DEFAULT_EXCLUDED_STREAM_NAMES = [
   "committers/notification",
   "tooling/Package Crawlers",
   "test.fhir.org/internal",
@@ -165,13 +165,15 @@ async function getMessagesByIds(creds: Credentials, messageIds: number[]): Promi
   return result.messages || [];
 }
 
-function createDatabase(dbPath: string): Database {
+function createDatabase(dbPath: string, reset=true): Database {
   const db = new Database(dbPath);
   db.exec("PRAGMA journal_mode = WAL");
   
-  // Drop old tables for fresh start
+  db.exec("PRAGMA busy_timeout=15000");
+  if(!reset && db.query("select 1 from sqlite_master where name='messages'").get())return db;
+  // Reset only this source
   db.exec("DROP TABLE IF EXISTS messages_fts");
-  db.exec("DROP TABLE IF EXISTS loader_state");
+
   db.exec("DROP TABLE IF EXISTS messages");
   db.exec("DROP TABLE IF EXISTS streams");
   
@@ -216,6 +218,7 @@ function createDatabase(dbPath: string): Database {
   `);
 
   createStateTable(db);
+  db.run("delete from loader_state where key like 'zulip.%'");
   createFtsTriggers(db);
   
   return db;
@@ -668,7 +671,7 @@ Options:
   --email <email>      Your chat.fhir.org email
   --api-key <key>      Your Zulip API key
   --cred-file <path>   Path to zuliprc-style credentials file
-  --output <file>      Output database path (default: zulip/data.db)
+  --output <file>      Output database path (default: exports/community.db)
   --resume             Resume interrupted download / append new messages
   --incremental        Append new messages and apply queued edit/delete events
   --include-noisy-streams
@@ -689,7 +692,7 @@ To get API credentials:
       email: { type: "string" },
       "api-key": { type: "string" },
       "cred-file": { type: "string" },
-      output: { type: "string", default: new URL("./data.db", import.meta.url).pathname },
+      output: { type: "string", default: process.env.COMMUNITY_DB || new URL("../exports/community.db", import.meta.url).pathname },
       resume: { type: "boolean", default: false },
       incremental: { type: "boolean", default: false },
       "include-noisy-streams": { type: "boolean", default: false },
@@ -720,7 +723,7 @@ To get API credentials:
     console.error("  bun run src/download.ts --cred-file <path>");
     console.error("  bun run src/download.ts --browser  (for public streams only)");
     console.error("\nOptions:");
-    console.error("  --output <file>   Output database path (default: zulip/data.db)");
+    console.error("  --output <file>   Output database path (default: exports/community.db)");
     console.error("  --resume          Resume interrupted download / append new messages");
     console.error("  --incremental     Append new messages and apply queued edit/delete events");
     console.error("  --include-noisy-streams");
@@ -729,4 +732,6 @@ To get API credentials:
   }
 }
 
-main().catch(console.error);
+if (import.meta.main) main().catch(console.error);
+
+export { createDatabase, createIndexes };

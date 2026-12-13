@@ -18,7 +18,7 @@ bun install
 # Sizes vary by stream; use moving "latest" tags maintained per data stream.
 curl -L "https://github.com/jmandel/fhir-community-search/releases/download/jira-latest/jira-data.db.gz" | gzip -dc > jira/data.db
 curl -L "https://github.com/jmandel/fhir-community-search/releases/download/zulip-latest/zulip-data.db.gz" | gzip -dc > zulip/data.db
-curl -L "https://github.com/jmandel/fhir-community-search/releases/download/confluence-latest/confluence-data.db.gz" | gzip -dc > confluence/data.db
+curl -fL "https://github.com/jmandel/fhir-community-search/releases/download/confluence-latest/confluence-data.db.gz" | gzip -dc > confluence/data.db
 
 # Build a lightweight spec catalog.
 # Defaults include all QAS/package-list metadata and a bounded recent published-feed scan.
@@ -31,7 +31,7 @@ bun run spec:sync catalog
 |--------|--------|
 | **Jira** | 50k+ indexed HL7 Jira issues from jira.hl7.org. Default scope includes FHIR specification issues (`FHIR-*`), historical HL7 Terminology Authority issues (`HTA-*`), and current UTG change proposals (`UP-*`). |
 | **Zulip** | Public-channel messages from chat.fhir.org community discussions |
-| **Confluence** | HL7 WG pages, minutes, agendas, and publication requests from confluence.hl7.org |
+| **Confluence** | Public work group pages, minutes, agendas and references from the release allowlist |
 | **Spec** | FHIR core and IG package/source locator based on package-list, package feeds, QAS, and git |
 
 ## Usage

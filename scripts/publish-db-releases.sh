@@ -5,7 +5,7 @@ usage() {
   cat <<'USAGE'
 Usage: scripts/publish-db-releases.sh [all|jira|zulip|confluence] [--dry-run] [--no-upload]
 
-Vacuum, gzip, and publish the moving database release assets:
+Project, verify, gzip, and publish the moving database release assets:
   jira-latest  -> jira-data.db.gz
   zulip-latest -> zulip-data.db.gz
   confluence-latest -> confluence-data.db.gz
@@ -15,6 +15,8 @@ Options:
   --no-upload  Vacuum/compress only.
 
 Environment:
+  COMMUNITY_DB Private input database (default: exports/community.db).
+  RELEASE_DIR  Directory for the public gzip files (default: working directory).
   DATE         Snapshot date for release titles/notes (default: current UTC date).
   GH_REPO      GitHub repo for gh commands (default: jmandel/fhir-community-search).
 USAGE
@@ -71,27 +73,6 @@ vacuum_db() {
     const pages = db.query("PRAGMA page_count").get().page_count;
     db.close();
     console.log(`${path}: freelist=${free} pages=${pages}`);
-  ' "$db"
-}
-
-prepare_release_db() {
-  local kind="$1"
-  local db="$2"
-  if [[ "$kind" != "confluence" ]]; then
-    return
-  fi
-
-  echo "==> Stripping Confluence raw API payloads"
-  bun -e '
-    import { Database } from "bun:sqlite";
-    const path = Bun.argv[1];
-    const db = new Database(path);
-    const before = db.query("SELECT COUNT(*) AS cnt FROM pages WHERE raw_json IS NOT NULL").get().cnt;
-    if (before) {
-      db.exec("UPDATE pages SET raw_json = NULL WHERE raw_json IS NOT NULL");
-    }
-    db.close();
-    console.log(`${path}: raw_json_stripped=${before}`);
   ' "$db"
 }
 
@@ -183,18 +164,22 @@ publish_one() {
     exit 1
   }
 
-  prepare_release_db "$kind" "$db_path"
+  local input="$db_path"
+  local output="${RELEASE_DIR:-.}/$asset"
+  db_path="$stage/$kind.db"
+  bun scripts/project-release.ts "$kind" "$input" "$db_path"
 
   echo "==> Vacuuming $db_path"
   vacuum_db "$db_path"
   assert_counts "$kind" "$db_path"
 
   echo "==> Compressing $db_path -> $asset"
-  gzip -9 -c "$db_path" > "$asset"
+  gzip -6 -c "$db_path" > "$stage/$asset"
+  mv "$stage/$asset" "$output"
 
   local size sha stats notes download_url
-  size="$(du -h "$asset" | awk "{print \$1}")"
-  sha="$(sha256sum "$asset" | awk "{print \$1}")"
+  size="$(du -h "$output" | awk "{print \$1}")"
+  sha="$(sha256sum "$output" | awk "{print \$1}")"
   stats="$(stats_json "$kind" "$db_path")"
   download_url="https://github.com/${GH_REPO}/releases/download/${tag}/${asset}"
   notes=$'Snapshot date (UTC): '"$DATE"$'\nAsset: '"$asset"$' (gzip-compressed SQLite)\nSize: '"$size"$'\nSHA256: '"$sha"$'\nDownload: '"$download_url"$'\n\nStats:\n'"$stats"
@@ -214,18 +199,22 @@ publish_one() {
   fi
 
   if gh release view "$tag" --repo "$GH_REPO" >/dev/null 2>&1; then
-    gh release upload "$tag" "$asset" --clobber --repo "$GH_REPO"
+    gh release upload "$tag" "$output" --clobber --repo "$GH_REPO"
   else
-    gh release create "$tag" "$asset" --title "$title" --notes "$notes" --repo "$GH_REPO"
+    gh release create "$tag" "$output" --title "$title" --notes "$notes" --repo "$GH_REPO"
   fi
   gh release edit "$tag" --title "$title" --notes "$notes" --repo "$GH_REPO"
 }
 
+umask 077
+stage=$(mktemp -d "${TMPDIR:-.}/release.XXXXXXXX")
+trap 'find "$stage" -type f -delete; rmdir "$stage"' EXIT
+collection="${COMMUNITY_DB:-exports/community.db}"
 case "$target" in
   all|jira)
     publish_one \
       jira \
-      jira/data.db \
+      "$collection" \
       jira-data.db.gz \
       jira-latest \
       "FHIR Community Search - Jira Data - ${DATE}"
@@ -236,7 +225,7 @@ case "$target" in
   all|zulip)
     publish_one \
       zulip \
-      zulip/data.db \
+      "$collection" \
       zulip-data.db.gz \
       zulip-latest \
       "FHIR Community Search - Zulip Data - ${DATE}"
@@ -247,7 +236,7 @@ case "$target" in
   all|confluence)
     publish_one \
       confluence \
-      confluence/data.db \
+      "$collection" \
       confluence-data.db.gz \
       confluence-latest \
       "FHIR Community Search - Confluence Data - ${DATE}"
